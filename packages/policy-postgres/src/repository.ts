@@ -5,8 +5,17 @@ import {
 } from "@agenttrust/policy-management";
 import {
   PolicyLifecycleEventSchema,
+  PolicyEventCursorSchema,
+  PolicyEventPageSchema,
+  PolicySummarySchema,
+  PolicySummaryPageSchema,
+  PolicyVersionPageSchema,
   PolicyVersionRecordSchema,
   type PolicyLifecycleEvent,
+  type PolicyEventPage,
+  type PolicySummary,
+  type PolicySummaryPage,
+  type PolicyVersionPage,
   type PolicyVersionRecord,
 } from "@agenttrust/policy-management";
 import type {
@@ -54,6 +63,14 @@ type EventRow = QueryResultRow & {
   aggregate_revision: number | null;
   related_version_number: number | null;
   reason_code: string;
+};
+
+type PolicySummaryRow = QueryResultRow & {
+  tenant_id: string;
+  policy_id: string;
+  aggregate_revision: number;
+  latest_version_number: number;
+  active_version_number: number | null;
 };
 
 const versionColumns = `
@@ -163,7 +180,10 @@ function eventFromRow(row: EventRow): PolicyLifecycleEvent {
     versionNumber: row.version_number,
     actorId: row.actor_id,
     action: row.action,
-    timestamp: timestamp(row.event_timestamp),
+    timestamp:
+      typeof row.event_timestamp === "string"
+        ? row.event_timestamp
+        : timestamp(row.event_timestamp),
     outcome: row.outcome,
     ...(row.revision === null ? {} : { revision: row.revision }),
     ...(row.aggregate_revision === null
@@ -222,6 +242,132 @@ class PostgresPolicyTransaction {
   private identityId?: string;
 
   constructor(private readonly client: PoolClient) {}
+
+  async getPolicySummary(
+    tenantId: string,
+    policyId: string,
+  ): Promise<PolicySummary | undefined> {
+    await this.setTenant(tenantId);
+    const result = await this.client.query<PolicySummaryRow>(
+      `SELECT p.tenant_id, p.policy_id, p.aggregate_revision,
+              latest.version_number AS latest_version_number,
+              active.version_number AS active_version_number
+       FROM policies p
+       JOIN LATERAL (
+         SELECT v.version_number
+         FROM policy_versions v
+         WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+         ORDER BY v.version_number DESC
+         LIMIT 1
+       ) latest ON true
+       LEFT JOIN LATERAL (
+         SELECT v.version_number
+         FROM policy_versions v
+         WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+           AND v.lifecycle_state = 'active'
+         LIMIT 1
+       ) active ON true
+       WHERE p.tenant_id = $1 AND p.policy_id = $2`,
+      [tenantId, policyId],
+    );
+    const row = result.rows[0];
+    if (row === undefined) return undefined;
+    const parsed = PolicySummarySchema.safeParse({
+      tenantId: row.tenant_id,
+      policyId: row.policy_id,
+      aggregateRevision: row.aggregate_revision,
+      latestVersionNumber: row.latest_version_number,
+      activeVersionNumber: row.active_version_number,
+    });
+    if (!parsed.success) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return parsed.data;
+  }
+
+  async listPolicySummaries(
+    tenantId: string,
+    afterPolicyId: string | undefined,
+    limit: number,
+  ): Promise<PolicySummaryPage> {
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      (afterPolicyId !== undefined &&
+        (typeof afterPolicyId !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterPolicyId)))
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    await this.setTenant(tenantId);
+    const result =
+      afterPolicyId === undefined
+        ? await this.client.query<PolicySummaryRow>(
+            `SELECT p.tenant_id, p.policy_id, p.aggregate_revision,
+              latest.version_number AS latest_version_number,
+              active.version_number AS active_version_number
+             FROM policies p
+             JOIN LATERAL (
+               SELECT v.version_number
+               FROM policy_versions v
+               WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+               ORDER BY v.version_number DESC
+               LIMIT 1
+             ) latest ON true
+             LEFT JOIN LATERAL (
+               SELECT v.version_number
+               FROM policy_versions v
+               WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+                 AND v.lifecycle_state = 'active'
+               LIMIT 1
+             ) active ON true
+             WHERE p.tenant_id = $1
+             ORDER BY p.policy_id ASC
+             LIMIT $2`,
+            [tenantId, limit + 1],
+          )
+        : await this.client.query<PolicySummaryRow>(
+            `SELECT p.tenant_id, p.policy_id, p.aggregate_revision,
+                    latest.version_number AS latest_version_number,
+                    active.version_number AS active_version_number
+             FROM policies p
+             JOIN LATERAL (
+               SELECT v.version_number
+               FROM policy_versions v
+               WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+               ORDER BY v.version_number DESC
+               LIMIT 1
+             ) latest ON true
+             LEFT JOIN LATERAL (
+               SELECT v.version_number
+               FROM policy_versions v
+               WHERE v.tenant_id = p.tenant_id AND v.policy_id = p.policy_id
+                 AND v.lifecycle_state = 'active'
+               LIMIT 1
+             ) active ON true
+             WHERE p.tenant_id = $1 AND p.policy_id > $2
+             ORDER BY p.policy_id ASC
+             LIMIT $3`,
+            [tenantId, afterPolicyId, limit + 1],
+          );
+    const hasNextPage = result.rows.length > limit;
+    const rows = result.rows.slice(0, limit);
+    const parsed = PolicySummaryPageSchema.safeParse({
+      items: rows.map((row) => ({
+        tenantId: row.tenant_id,
+        policyId: row.policy_id,
+        aggregateRevision: row.aggregate_revision,
+        latestVersionNumber: row.latest_version_number,
+        activeVersionNumber: row.active_version_number,
+      })),
+      nextAfterPolicyId: hasNextPage ? (rows.at(-1)?.policy_id ?? null) : null,
+    });
+    if (!parsed.success) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return parsed.data;
+  }
 
   async getActiveMembershipForAuthorization(
     identityId: string,
@@ -283,6 +429,54 @@ class PostgresPolicyTransaction {
       [tenantId, policyId],
     );
     return result.rows.map(versionFromRow);
+  }
+
+  async listVersionPage(
+    tenantId: string,
+    policyId: string,
+    afterVersionNumber: number | undefined,
+    limit: number,
+  ): Promise<PolicyVersionPage> {
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      (afterVersionNumber !== undefined &&
+        (!Number.isInteger(afterVersionNumber) ||
+          afterVersionNumber < 1 ||
+          afterVersionNumber > 2_147_483_647))
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    await this.setTenant(tenantId);
+    const result =
+      afterVersionNumber === undefined
+        ? await this.client.query<VersionRow>(
+            `SELECT ${versionColumns} FROM policy_versions
+             WHERE tenant_id = $1 AND policy_id = $2
+             ORDER BY version_number ASC
+             LIMIT $3`,
+            [tenantId, policyId, limit + 1],
+          )
+        : await this.client.query<VersionRow>(
+            `SELECT ${versionColumns} FROM policy_versions
+             WHERE tenant_id = $1 AND policy_id = $2 AND version_number > $3
+             ORDER BY version_number ASC
+             LIMIT $4`,
+            [tenantId, policyId, afterVersionNumber, limit + 1],
+          );
+    const hasNextPage = result.rows.length > limit;
+    const rows = result.rows.slice(0, limit);
+    const parsed = PolicyVersionPageSchema.safeParse({
+      items: rows.map(versionFromRow),
+      nextAfterVersionNumber: hasNextPage
+        ? (rows.at(-1)?.version_number ?? null)
+        : null,
+    });
+    if (!parsed.success) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return parsed.data;
   }
 
   async getActiveVersion(
@@ -577,7 +771,9 @@ class PostgresPolicyTransaction {
     await this.setTenant(tenantId);
     const result = await this.client.query<EventRow>(
       `SELECT event_id, tenant_id, policy_id, version_number, actor_id, action,
-              event_timestamp, outcome, revision, aggregate_revision,
+              to_char(event_timestamp AT TIME ZONE 'UTC',
+                'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS event_timestamp,
+              outcome, revision, aggregate_revision,
               related_version_number, reason_code
        FROM policy_lifecycle_events
        WHERE tenant_id = $1 AND policy_id = $2
@@ -585,6 +781,75 @@ class PostgresPolicyTransaction {
       [tenantId, policyId],
     );
     return result.rows.map(eventFromRow);
+  }
+
+  async listEventPage(
+    tenantId: string,
+    policyId: string,
+    afterTimestamp: string | undefined,
+    afterEventId: string | undefined,
+    limit: number,
+  ): Promise<PolicyEventPage> {
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      (afterTimestamp === undefined) !== (afterEventId === undefined)
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    if (afterTimestamp !== undefined) {
+      const cursor = PolicyEventCursorSchema.safeParse({
+        timestamp: afterTimestamp,
+        eventId: afterEventId,
+      });
+      if (!cursor.success) {
+        throw new PolicyManagementError("INVALID_INPUT");
+      }
+    }
+
+    await this.setTenant(tenantId);
+    const result =
+      afterTimestamp === undefined
+        ? await this.client.query<EventRow>(
+            `SELECT event_id, tenant_id, policy_id, version_number, actor_id, action,
+                    to_char(event_timestamp AT TIME ZONE 'UTC',
+                      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS event_timestamp,
+                    outcome, revision, aggregate_revision,
+                    related_version_number, reason_code
+             FROM policy_lifecycle_events
+             WHERE tenant_id = $1 AND policy_id = $2
+             ORDER BY event_timestamp ASC, event_id ASC
+             LIMIT $3`,
+            [tenantId, policyId, limit + 1],
+          )
+        : await this.client.query<EventRow>(
+            `SELECT event_id, tenant_id, policy_id, version_number, actor_id, action,
+                    to_char(event_timestamp AT TIME ZONE 'UTC',
+                      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS event_timestamp,
+                    outcome, revision, aggregate_revision,
+                    related_version_number, reason_code
+             FROM policy_lifecycle_events
+             WHERE tenant_id = $1 AND policy_id = $2
+               AND (event_timestamp, event_id) > ($3::timestamptz, $4::text)
+             ORDER BY event_timestamp ASC, event_id ASC
+             LIMIT $5`,
+            [tenantId, policyId, afterTimestamp, afterEventId, limit + 1],
+          );
+    const hasNextPage = result.rows.length > limit;
+    const rows = result.rows.slice(0, limit).map(eventFromRow);
+    const last = rows.at(-1);
+    const parsed = PolicyEventPageSchema.safeParse({
+      items: rows,
+      nextCursor:
+        hasNextPage && last !== undefined
+          ? { timestamp: last.timestamp, eventId: last.eventId }
+          : null,
+    });
+    if (!parsed.success) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return parsed.data;
   }
 
   private async setTenant(tenantId: string): Promise<void> {

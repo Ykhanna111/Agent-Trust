@@ -243,6 +243,9 @@ importers:
       "@agenttrust/identity":
         specifier: workspace:*
         version: link:../../packages/identity
+      "@agenttrust/policy-management":
+        specifier: workspace:*
+        version: link:../../packages/policy-management
       "@agenttrust/policy-postgres":
         specifier: workspace:*
         version: link:../../packages/policy-postgres

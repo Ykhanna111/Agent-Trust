@@ -4,9 +4,10 @@
 
 Phase 1.4 adds reusable identity verification and membership authorization
 foundations. It does not configure a real external identity provider or expose
-policy management APIs. `GET /health` remains public; `GET /v1/me` is the only
-authenticated route. No signup, tenant creation, membership assignment, policy
-CRUD, or runtime action routes exist.
+policy management APIs. In the Phase 1.4 boundary, `GET /health` remains
+public and `GET /v1/me` is the only authenticated route. Phase 1.5 later adds
+authenticated tenant creation and membership administration routes; policy
+CRUD and runtime action routes remain absent.
 
 The dependency direction is:
 
@@ -157,7 +158,8 @@ Authorization denials roll back the protected transaction. A generic failed
 authorization lifecycle event may be appended in a separate transaction after
 the rollback; no policy mutation or successful lifecycle event is committed.
 The production authorization adapter is present as a reusable service
-component, but policy management is not exposed through API routes.
+component. Phase 1.6 protected read routes invoke it within the policy
+management transaction; policy mutation routes remain unimplemented.
 
 ## API representation and error boundaries
 
@@ -168,10 +170,12 @@ service and database error details are mapped to generic messages. Authorization
 headers remain redacted by Fastify logging; authentication failures log no
 token or subject.
 
-No policy route, public tenant selector, membership administration route, or
-role assignment API was added. Future policy routes must construct their
-actor from the verified principal, treat any requested tenant as untrusted,
-and execute the service's transaction-bound authorization.
+Phase 1.4 added no policy route or public tenant selector. Phase 1.5 adds
+membership administration routes, and Phase 1.6 adds protected policy read
+routes. Policy mutation routes remain unimplemented. No role claims from
+clients are trusted; future policy routes must construct their actor from the
+verified principal, treat any requested tenant as untrusted, and execute the
+service's transaction-bound authorization.
 
 ## Verification and limitations
 
@@ -204,6 +208,8 @@ revocation concurrency, and authenticated `/v1/me` behavior.
 
 This foundation does not prove a production tenant boundary. A real provider,
 its tenant/account lifecycle synchronization, database least-privilege
-provisioning, TLS, backups, monitoring, rate limits, MFA/step-up, privileged
-membership provisioning, comprehensive audit, and independent security
-assessment remain future work.
+provisioning, TLS, backups, monitoring, tenant-creation abuse controls,
+rate limits, MFA/step-up, comprehensive audit, and independent security
+assessment remain future work. Phase 1.5 implements owner/admin membership
+provisioning for existing identities; email invitations and provider-driven
+provisioning are not implemented.

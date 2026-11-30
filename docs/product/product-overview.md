@@ -22,7 +22,12 @@ interfaces. These are product goals, not claims about current implementation.
 
 ## Current boundary
 
-The repository is at the engineering-foundation stage. It currently provides a
-web application shell, a process health endpoint, shared health response
-validation, and development standards. It does not yet assess agents, enforce
-policies, store user or agent records, or provide a production control plane.
+The repository is at the security-core foundation stage. It currently
+provides a web application shell, API health and authenticated identity and
+tenant/membership routes, internal identity and tenant/membership persistence,
+a deterministic policy evaluator, policy lifecycle management, and PostgreSQL
+policy persistence. Protected policy read APIs expose tenant-scoped summaries,
+versions, and lifecycle events; policy mutation APIs remain unimplemented.
+The evaluator and lifecycle store do not enforce agent/tool actions. The
+repository does not yet assess agents, store agent records, or provide a
+production control plane.

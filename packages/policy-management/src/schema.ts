@@ -137,6 +137,51 @@ export const PolicyVersionRecordSchema = z
     }
   });
 
+export const PolicyVersionPageSchema = z
+  .object({
+    items: z.array(PolicyVersionRecordSchema).max(100),
+    nextAfterVersionNumber: z
+      .number()
+      .int()
+      .min(1)
+      .max(2_147_483_647)
+      .nullable(),
+  })
+  .strict()
+  .superRefine((page, context) => {
+    if (page.items.length === 0 && page.nextAfterVersionNumber !== null) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextAfterVersionNumber"],
+        message: "An empty page cannot have a next cursor.",
+      });
+    }
+    if (
+      page.nextAfterVersionNumber !== null &&
+      page.items.at(-1)?.lifecycle.versionNumber !== page.nextAfterVersionNumber
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextAfterVersionNumber"],
+        message: "The next cursor must identify the last returned version.",
+      });
+    }
+    if (
+      page.items.some(
+        (record, index) =>
+          index > 0 &&
+          record.lifecycle.versionNumber <=
+            page.items[index - 1]!.lifecycle.versionNumber,
+      )
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["items"],
+        message: "Policy versions must be ordered by ascending version number.",
+      });
+    }
+  });
+
 export const PolicyActorContextSchema = z
   .object({
     actorId: IdentifierSchema,
@@ -150,6 +195,42 @@ export const PolicyTargetSchema = z
     versionNumber: z.number().int().min(1).max(2_147_483_647).optional(),
   })
   .strict();
+
+export const PolicySummarySchema = z
+  .object({
+    tenantId: IdentifierSchema,
+    policyId: IdentifierSchema,
+    aggregateRevision: z.number().int().min(1).max(2_147_483_647),
+    latestVersionNumber: z.number().int().min(1).max(2_147_483_647),
+    activeVersionNumber: z.number().int().min(1).max(2_147_483_647).nullable(),
+  })
+  .strict();
+
+export const PolicySummaryPageSchema = z
+  .object({
+    items: z.array(PolicySummarySchema).max(100),
+    nextAfterPolicyId: IdentifierSchema.nullable(),
+  })
+  .strict()
+  .superRefine((page, context) => {
+    if (page.items.length === 0 && page.nextAfterPolicyId !== null) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextAfterPolicyId"],
+        message: "An empty page cannot have a next cursor.",
+      });
+    }
+    if (
+      page.nextAfterPolicyId !== null &&
+      page.items.at(-1)?.policyId !== page.nextAfterPolicyId
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextAfterPolicyId"],
+        message: "The next cursor must identify the last returned item.",
+      });
+    }
+  });
 
 export const PolicyAuthorizationFailureSchema = z
   .object({
@@ -201,6 +282,40 @@ export const PolicyLifecycleEventSchema = z
   })
   .strict();
 
+export const PolicyEventCursorSchema = z
+  .object({
+    timestamp: TimestampSchema,
+    eventId: IdentifierSchema,
+  })
+  .strict();
+
+export const PolicyEventPageSchema = z
+  .object({
+    items: z.array(PolicyLifecycleEventSchema).max(100),
+    nextCursor: PolicyEventCursorSchema.nullable(),
+  })
+  .strict()
+  .superRefine((page, context) => {
+    if (page.items.length === 0 && page.nextCursor !== null) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextCursor"],
+        message: "An empty page cannot have a next cursor.",
+      });
+    }
+    if (
+      page.nextCursor !== null &&
+      (page.items.at(-1)?.timestamp !== page.nextCursor.timestamp ||
+        page.items.at(-1)?.eventId !== page.nextCursor.eventId)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["nextCursor"],
+        message: "The next cursor must identify the last returned event.",
+      });
+    }
+  });
+
 export type PolicyLifecycleState = z.infer<typeof PolicyLifecycleStateSchema>;
 export type PolicyPermission = z.infer<typeof PolicyPermissionSchema>;
 export type PolicyLifecycleReason = z.infer<typeof PolicyLifecycleReasonSchema>;
@@ -209,10 +324,15 @@ export type PolicyLifecycleMetadata = z.infer<
   typeof PolicyLifecycleMetadataSchema
 >;
 export type PolicyVersionRecord = z.infer<typeof PolicyVersionRecordSchema>;
+export type PolicyVersionPage = z.infer<typeof PolicyVersionPageSchema>;
 export type PolicyActorContext = z.infer<typeof PolicyActorContextSchema>;
 export type PolicyTarget = z.infer<typeof PolicyTargetSchema>;
+export type PolicySummary = z.infer<typeof PolicySummarySchema>;
+export type PolicySummaryPage = z.infer<typeof PolicySummaryPageSchema>;
 export type PolicyLifecycleAction = z.infer<typeof PolicyLifecycleActionSchema>;
 export type PolicyLifecycleEventReason = z.infer<
   typeof PolicyLifecycleEventReasonSchema
 >;
 export type PolicyLifecycleEvent = z.infer<typeof PolicyLifecycleEventSchema>;
+export type PolicyEventCursor = z.infer<typeof PolicyEventCursorSchema>;
+export type PolicyEventPage = z.infer<typeof PolicyEventPageSchema>;

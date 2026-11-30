@@ -1,10 +1,17 @@
 import {
   PolicyLifecycleEventSchema,
+  PolicyEventCursorSchema,
+  PolicyEventPageSchema,
+  PolicySummarySchema,
+  PolicyVersionPageSchema,
+  type PolicySummaryPage,
+  type PolicyEventPage,
+  type PolicyVersionPage,
   PolicyVersionRecordSchema,
   type PolicyLifecycleEvent,
   type PolicyVersionRecord,
 } from "../schema.js";
-import { PolicyRepositoryConflict } from "../errors.js";
+import { PolicyManagementError, PolicyRepositoryConflict } from "../errors.js";
 import type {
   ActivateVersionCommand,
   CreatePolicyRecord,
@@ -31,6 +38,20 @@ function aggregateKey(tenantId: string, policyId: string): string {
 
 function clone<T>(value: T): T {
   return structuredClone(value);
+}
+
+function compareEvents(
+  left: Pick<PolicyLifecycleEvent, "timestamp" | "eventId">,
+  right: Pick<PolicyLifecycleEvent, "timestamp" | "eventId">,
+): number {
+  const timestampOrder =
+    Date.parse(left.timestamp) - Date.parse(right.timestamp);
+  if (timestampOrder !== 0) return timestampOrder;
+  return left.eventId < right.eventId
+    ? -1
+    : left.eventId > right.eventId
+      ? 1
+      : 0;
 }
 
 function validRecord(input: unknown): PolicyVersionRecord {
@@ -61,6 +82,76 @@ class InMemoryTransaction implements PolicyRepositoryTransaction {
 
   async getActiveMembershipForAuthorization(): Promise<undefined> {
     return undefined;
+  }
+
+  async getPolicySummary(tenantId: string, policyId: string) {
+    const aggregate = this.state.aggregates.get(
+      aggregateKey(tenantId, policyId),
+    );
+    if (aggregate === undefined) return undefined;
+    const versions = [...aggregate.versions.values()];
+    const parsed = PolicySummarySchema.safeParse({
+      tenantId,
+      policyId,
+      aggregateRevision: aggregate.revision,
+      latestVersionNumber: Math.max(
+        ...versions.map((record) => record.lifecycle.versionNumber),
+      ),
+      activeVersionNumber:
+        versions.find((record) => record.lifecycle.state === "active")
+          ?.lifecycle.versionNumber ?? null,
+    });
+    if (!parsed.success) {
+      throw new Error("Invalid policy summary in the test repository.");
+    }
+    return parsed.data;
+  }
+
+  async listPolicySummaries(
+    tenantId: string,
+    afterPolicyId: string | undefined,
+    limit: number,
+  ): Promise<PolicySummaryPage> {
+    const summaries = [...this.state.aggregates.entries()]
+      .map(([key, aggregate]) => {
+        const [aggregateTenantId, policyId] = JSON.parse(key) as [
+          string,
+          string,
+        ];
+        if (aggregateTenantId !== tenantId) {
+          return undefined;
+        }
+        const versions = [...aggregate.versions.values()];
+        return {
+          tenantId: aggregateTenantId,
+          policyId,
+          aggregateRevision: aggregate.revision,
+          latestVersionNumber: Math.max(
+            ...versions.map((record) => record.lifecycle.versionNumber),
+          ),
+          activeVersionNumber:
+            versions.find((record) => record.lifecycle.state === "active")
+              ?.lifecycle.versionNumber ?? null,
+        };
+      })
+      .filter(
+        (summary): summary is NonNullable<typeof summary> =>
+          summary !== undefined &&
+          (afterPolicyId === undefined || summary.policyId > afterPolicyId),
+      )
+      .sort((left, right) =>
+        left.policyId < right.policyId
+          ? -1
+          : left.policyId > right.policyId
+            ? 1
+            : 0,
+      );
+    const hasNextPage = summaries.length > limit;
+    const items = summaries.slice(0, limit);
+    return {
+      items,
+      nextAfterPolicyId: hasNextPage ? (items.at(-1)?.policyId ?? null) : null,
+    };
   }
 
   async getAggregateRevision(
@@ -97,6 +188,32 @@ class InMemoryTransaction implements PolicyRepositoryTransaction {
               left.lifecycle.versionNumber - right.lifecycle.versionNumber,
           )
           .map(clone);
+  }
+
+  async listVersionPage(
+    tenantId: string,
+    policyId: string,
+    afterVersionNumber: number | undefined,
+    limit: number,
+  ): Promise<PolicyVersionPage> {
+    const records = await this.listVersions(tenantId, policyId);
+    const filtered = records.filter(
+      (record) =>
+        afterVersionNumber === undefined ||
+        record.lifecycle.versionNumber > afterVersionNumber,
+    );
+    const hasNextPage = filtered.length > limit;
+    const items = filtered.slice(0, limit);
+    const parsed = PolicyVersionPageSchema.safeParse({
+      items,
+      nextAfterVersionNumber: hasNextPage
+        ? (items.at(-1)?.lifecycle.versionNumber ?? null)
+        : null,
+    });
+    if (!parsed.success) {
+      throw new Error("Invalid policy version page in the test repository.");
+    }
+    return parsed.data;
   }
 
   async getActiveVersion(
@@ -288,7 +405,57 @@ class InMemoryTransaction implements PolicyRepositoryTransaction {
       .filter(
         (event) => event.tenantId === tenantId && event.policyId === policyId,
       )
+      .sort(compareEvents)
       .map(clone);
+  }
+
+  async listEventPage(
+    tenantId: string,
+    policyId: string,
+    afterTimestamp: string | undefined,
+    afterEventId: string | undefined,
+    limit: number,
+  ): Promise<PolicyEventPage> {
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      (afterTimestamp === undefined) !== (afterEventId === undefined)
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    const cursor =
+      afterTimestamp === undefined
+        ? undefined
+        : PolicyEventCursorSchema.safeParse({
+            timestamp: afterTimestamp,
+            eventId: afterEventId,
+          });
+    if (cursor !== undefined && !cursor.success) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    const ordered = this.state.events
+      .filter(
+        (event) =>
+          event.tenantId === tenantId &&
+          event.policyId === policyId &&
+          (cursor === undefined || compareEvents(event, cursor.data) > 0),
+      )
+      .sort(compareEvents);
+    const hasNextPage = ordered.length > limit;
+    const items = ordered.slice(0, limit).map(clone);
+    const last = items.at(-1);
+    const parsed = PolicyEventPageSchema.safeParse({
+      items,
+      nextCursor:
+        hasNextPage && last !== undefined
+          ? { timestamp: last.timestamp, eventId: last.eventId }
+          : null,
+    });
+    if (!parsed.success) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return parsed.data;
   }
 
   private requireAggregate(key: string): Aggregate {

@@ -6,9 +6,11 @@
 `@agenttrust/policy-management`. The policy engine remains pure, and the
 management package depends only on the repository port, not PostgreSQL.
 Creating a repository instance is explicit; importing the package does not
-open a connection. The API does not instantiate the policy repository in this
-phase; it may instantiate the separate identity repository when authentication
-is configured.
+open a connection. When authentication and database configuration are
+present, the API instantiates the identity, tenant, and policy repositories.
+The policy service currently exposes protected, tenant-scoped read routes for
+summaries, versions, and lifecycle events; policy mutation routes remain
+unimplemented.
 
 The adapter targets PostgreSQL 17 and Node.js 24. It uses the maintained
 `pg` 8.x driver and parameterized SQL. The versioned migrations are plain SQL
@@ -184,9 +186,10 @@ placeholders, not credentials. The connection string is never logged.
 ## Remaining limitations
 
 - JWT verification, external identity mapping, tenant membership persistence,
-  and transaction-bound policy authorization foundations exist. No real
-  external identity provider is configured, no membership provisioning API
-  exists, and the test authorization adapter is not production-ready.
+  and transaction-bound policy authorization foundations exist. Authenticated
+  tenant creation and existing-identity membership administration routes are
+  implemented; no real external identity provider is configured, and the test
+  policy-authorization adapter is not production-ready.
 - The database role and credential provisioning model, TLS, backups,
   retention, rotation, monitoring, and disaster recovery need production
   operational design.

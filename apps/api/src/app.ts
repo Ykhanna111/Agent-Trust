@@ -8,11 +8,24 @@ import { z } from "zod";
 import {
   AuthenticationRejected,
   AuthenticationUnavailable,
+  createPolicyActorContext,
   type IdentityAuthenticator,
   type TenantMembershipRepresentation,
   type TenantRepresentation,
   type VerifiedPrincipal,
 } from "@agenttrust/identity";
+import {
+  PolicyManagementError,
+  PolicyManagementService,
+  PolicyEventCursorSchema,
+  PolicyEventPageSchema,
+  PolicyLifecycleEventSchema,
+  PolicySummaryPageSchema,
+  PolicySummarySchema,
+  PolicyVersionPageSchema,
+  PolicyVersionRecordSchema,
+} from "@agenttrust/policy-management";
+import { PolicyPostgresUnavailable } from "@agenttrust/policy-postgres";
 import { RequestValidationError } from "./errors.js";
 import { validateRequest } from "./validation.js";
 
@@ -24,6 +37,14 @@ declare module "fastify" {
 
 export type AppDependencies = {
   identityAuthenticator?: IdentityAuthenticator;
+  policyManagementService?: Pick<
+    PolicyManagementService,
+    | "getPolicySummary"
+    | "getVersion"
+    | "listEventPage"
+    | "listPolicySummaries"
+    | "listVersionPage"
+  >;
   tenantRepository?: {
     createTenant(
       principal: VerifiedPrincipal,
@@ -207,6 +228,156 @@ export function buildApp(
       identityId: z.string().min(1).max(128),
     })
     .strict();
+  const PolicyTenantParamsSchema = z
+    .object({
+      tenantId: z
+        .string()
+        .min(1)
+        .max(128)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
+    })
+    .strict();
+  const PolicyDetailParamsSchema = z
+    .object({
+      tenantId: PolicyTenantParamsSchema.shape.tenantId,
+      policyId: z
+        .string()
+        .min(1)
+        .max(128)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
+    })
+    .strict();
+  const PolicyDetailQuerySchema = z.object({}).strict();
+  const PolicyVersionDetailParamsSchema = z
+    .object({
+      tenantId: PolicyTenantParamsSchema.shape.tenantId,
+      policyId: PolicyDetailParamsSchema.shape.policyId,
+      versionNumber: z
+        .string()
+        .regex(/^[1-9][0-9]*$/)
+        .transform(Number)
+        .pipe(z.number().int().min(1).max(2_147_483_647)),
+    })
+    .strict();
+  const PolicyVersionListQuerySchema = z
+    .object({
+      limit: z
+        .string()
+        .regex(/^[1-9][0-9]*$/)
+        .optional(),
+      afterVersionNumber: z
+        .string()
+        .regex(/^[1-9][0-9]*$/)
+        .optional(),
+    })
+    .strict()
+    .transform(({ limit, afterVersionNumber }) => ({
+      limit: limit === undefined ? 50 : Number(limit),
+      ...(afterVersionNumber === undefined
+        ? {}
+        : { afterVersionNumber: Number(afterVersionNumber) }),
+    }))
+    .pipe(
+      z
+        .object({
+          limit: z.number().int().min(1).max(100),
+          afterVersionNumber: z
+            .number()
+            .int()
+            .min(1)
+            .max(2_147_483_647)
+            .optional(),
+        })
+        .strict(),
+    );
+  const PolicyEventListQuerySchema = z
+    .object({
+      limit: z
+        .string()
+        .regex(/^[1-9][0-9]*$/)
+        .optional(),
+      afterTimestamp: PolicyLifecycleEventSchema.shape.timestamp.optional(),
+      afterEventId: PolicyLifecycleEventSchema.shape.eventId.optional(),
+    })
+    .strict()
+    .superRefine((query, context) => {
+      if (
+        (query.afterTimestamp === undefined) !==
+        (query.afterEventId === undefined)
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["afterTimestamp"],
+          message: "Both event cursor fields must be supplied together.",
+        });
+      }
+    })
+    .transform(({ limit, afterTimestamp, afterEventId }) => ({
+      limit: limit === undefined ? 50 : Number(limit),
+      ...(afterTimestamp === undefined || afterEventId === undefined
+        ? {}
+        : {
+            afterCursor: { timestamp: afterTimestamp, eventId: afterEventId },
+          }),
+    }))
+    .pipe(
+      z
+        .object({
+          limit: z.number().int().min(1).max(100),
+          afterCursor: PolicyEventCursorSchema.optional(),
+        })
+        .strict(),
+    );
+  const PolicyListQuerySchema = z
+    .object({
+      limit: z
+        .string()
+        .regex(/^[1-9][0-9]*$/)
+        .optional(),
+      afterPolicyId: z
+        .string()
+        .min(1)
+        .max(128)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+        .optional(),
+    })
+    .strict()
+    .transform(({ limit, afterPolicyId }) => ({
+      limit: limit === undefined ? 50 : Number(limit),
+      ...(afterPolicyId === undefined ? {} : { afterPolicyId }),
+    }))
+    .pipe(
+      z
+        .object({
+          limit: z.number().int().min(1).max(100),
+          afterPolicyId: z
+            .string()
+            .min(1)
+            .max(128)
+            .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+            .optional(),
+        })
+        .strict(),
+    );
+  const PolicySummaryListResponseSchema = z
+    .object({
+      tenantId: z
+        .string()
+        .min(1)
+        .max(128)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
+      ...PolicySummaryPageSchema.shape,
+    })
+    .strict()
+    .superRefine((page, context) => {
+      if (page.items.some((summary) => summary.tenantId !== page.tenantId)) {
+        context.addIssue({
+          code: "custom",
+          path: ["items"],
+          message: "Policy summaries must belong to the requested tenant.",
+        });
+      }
+    });
   const CreateMembershipSchema = z
     .object({
       identityId: z.string().trim().min(1).max(128),
@@ -292,6 +463,537 @@ export function buildApp(
       return undefined;
     }
   }
+
+  app.get("/v1/tenants/:tenantId/policies", async (request, reply) => {
+    const principal = await authenticate(request, reply);
+    if (principal === undefined) return;
+    if (dependencies.policyManagementService === undefined) {
+      return reply.code(503).send({
+        error: {
+          code: "SERVICE_UNAVAILABLE",
+          message: "Policy service is unavailable.",
+        },
+      });
+    }
+
+    const params = validateRequest(PolicyTenantParamsSchema, request.params);
+    const query = validateRequest(PolicyListQuerySchema, request.query);
+    const actor = createPolicyActorContext(principal, params.tenantId);
+
+    try {
+      const page =
+        await dependencies.policyManagementService.listPolicySummaries(
+          actor,
+          query.afterPolicyId,
+          query.limit,
+        );
+      const validatedPage = PolicySummaryPageSchema.safeParse(page);
+      if (!validatedPage.success) {
+        request.log.error(
+          { requestId: request.id },
+          "Policy summary page validation failed",
+        );
+        return reply.code(500).send({
+          error: {
+            code: "INTERNAL_ERROR",
+            message: "An unexpected error occurred.",
+          },
+        });
+      }
+      const response = PolicySummaryListResponseSchema.safeParse({
+        tenantId: params.tenantId,
+        ...validatedPage.data,
+      });
+      if (!response.success) {
+        request.log.error(
+          { requestId: request.id },
+          "Policy summary response validation failed",
+        );
+        return reply.code(500).send({
+          error: {
+            code: "INTERNAL_ERROR",
+            message: "An unexpected error occurred.",
+          },
+        });
+      }
+      return reply.send(response.data);
+    } catch (error) {
+      if (error instanceof PolicyManagementError) {
+        if (
+          error.code === "AUTHORIZATION_DENIED" ||
+          error.code === "NOT_FOUND"
+        ) {
+          return reply.code(404).send({
+            error: {
+              code: "RESOURCE_NOT_FOUND",
+              message: "Tenant or resource was not found.",
+            },
+          });
+        }
+        if (
+          error.code === "AUTHORIZATION_UNAVAILABLE" ||
+          error.code === "INVALID_CONTEXT"
+        ) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        if (error.code === "INVALID_INPUT") {
+          return reply.code(400).send({
+            error: {
+              code: "INVALID_REQUEST",
+              message: "Request validation failed.",
+            },
+          });
+        }
+      }
+      if (error instanceof PolicyPostgresUnavailable) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+      throw error;
+    }
+  });
+
+  app.get(
+    "/v1/tenants/:tenantId/policies/:policyId",
+    async (request, reply) => {
+      const principal = await authenticate(request, reply);
+      if (principal === undefined) return;
+      if (dependencies.policyManagementService === undefined) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+
+      const params = validateRequest(PolicyDetailParamsSchema, request.params);
+      validateRequest(PolicyDetailQuerySchema, request.query);
+      const actor = createPolicyActorContext(principal, params.tenantId);
+
+      try {
+        const summary =
+          await dependencies.policyManagementService.getPolicySummary(
+            actor,
+            params.policyId,
+          );
+        const response = PolicySummarySchema.safeParse(summary);
+        if (
+          !response.success ||
+          response.data.tenantId !== params.tenantId ||
+          response.data.policyId !== params.policyId
+        ) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy summary response validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        return reply.send(response.data);
+      } catch (error) {
+        if (error instanceof PolicyManagementError) {
+          if (
+            error.code === "AUTHORIZATION_DENIED" ||
+            error.code === "NOT_FOUND"
+          ) {
+            return reply.code(404).send({
+              error: {
+                code: "RESOURCE_NOT_FOUND",
+                message: "Tenant or resource was not found.",
+              },
+            });
+          }
+          if (
+            error.code === "AUTHORIZATION_UNAVAILABLE" ||
+            error.code === "INVALID_CONTEXT"
+          ) {
+            return reply.code(503).send({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Policy service is unavailable.",
+              },
+            });
+          }
+          if (error.code === "INVALID_INPUT") {
+            return reply.code(400).send({
+              error: {
+                code: "INVALID_REQUEST",
+                message: "Request validation failed.",
+              },
+            });
+          }
+        }
+        if (error instanceof PolicyPostgresUnavailable) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.get(
+    "/v1/tenants/:tenantId/policies/:policyId/versions",
+    async (request, reply) => {
+      const principal = await authenticate(request, reply);
+      if (principal === undefined) return;
+      if (dependencies.policyManagementService === undefined) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+
+      const params = validateRequest(PolicyDetailParamsSchema, request.params);
+      const query = validateRequest(
+        PolicyVersionListQuerySchema,
+        request.query,
+      );
+      const actor = createPolicyActorContext(principal, params.tenantId);
+
+      try {
+        const page = await dependencies.policyManagementService.listVersionPage(
+          actor,
+          params.policyId,
+          query.afterVersionNumber,
+          query.limit,
+        );
+        const validatedPage = PolicyVersionPageSchema.safeParse(page);
+        if (!validatedPage.success) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy version page validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        const response = z
+          .object({
+            tenantId: PolicyTenantParamsSchema.shape.tenantId,
+            policyId: PolicyDetailParamsSchema.shape.policyId,
+            ...PolicyVersionPageSchema.shape,
+          })
+          .strict()
+          .superRefine((result, context) => {
+            if (
+              result.items.some(
+                (record) =>
+                  record.definition.tenantId !== result.tenantId ||
+                  record.definition.policyId !== result.policyId ||
+                  (query.afterVersionNumber !== undefined &&
+                    record.lifecycle.versionNumber <= query.afterVersionNumber),
+              )
+            ) {
+              context.addIssue({
+                code: "custom",
+                path: ["items"],
+                message: "Policy versions must match the requested scope.",
+              });
+            }
+          })
+          .safeParse({
+            tenantId: params.tenantId,
+            policyId: params.policyId,
+            ...validatedPage.data,
+          });
+        if (!response.success) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy version response validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        return reply.send(response.data);
+      } catch (error) {
+        if (error instanceof PolicyManagementError) {
+          if (
+            error.code === "AUTHORIZATION_DENIED" ||
+            error.code === "NOT_FOUND"
+          ) {
+            return reply.code(404).send({
+              error: {
+                code: "RESOURCE_NOT_FOUND",
+                message: "Tenant or resource was not found.",
+              },
+            });
+          }
+          if (
+            error.code === "AUTHORIZATION_UNAVAILABLE" ||
+            error.code === "INVALID_CONTEXT"
+          ) {
+            return reply.code(503).send({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Policy service is unavailable.",
+              },
+            });
+          }
+          if (error.code === "INVALID_INPUT") {
+            return reply.code(400).send({
+              error: {
+                code: "INVALID_REQUEST",
+                message: "Request validation failed.",
+              },
+            });
+          }
+        }
+        if (error instanceof PolicyPostgresUnavailable) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.get(
+    "/v1/tenants/:tenantId/policies/:policyId/versions/:versionNumber",
+    async (request, reply) => {
+      const principal = await authenticate(request, reply);
+      if (principal === undefined) return;
+      if (dependencies.policyManagementService === undefined) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+
+      const params = validateRequest(
+        PolicyVersionDetailParamsSchema,
+        request.params,
+      );
+      validateRequest(PolicyDetailQuerySchema, request.query);
+      const actor = createPolicyActorContext(principal, params.tenantId);
+
+      try {
+        const record = await dependencies.policyManagementService.getVersion(
+          actor,
+          params.policyId,
+          params.versionNumber,
+        );
+        const response = PolicyVersionRecordSchema.safeParse(record);
+        if (
+          !response.success ||
+          response.data.definition.tenantId !== params.tenantId ||
+          response.data.definition.policyId !== params.policyId ||
+          response.data.lifecycle.versionNumber !== params.versionNumber
+        ) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy version response validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        return reply.send(response.data);
+      } catch (error) {
+        if (error instanceof PolicyManagementError) {
+          if (
+            error.code === "AUTHORIZATION_DENIED" ||
+            error.code === "NOT_FOUND"
+          ) {
+            return reply.code(404).send({
+              error: {
+                code: "RESOURCE_NOT_FOUND",
+                message: "Tenant or resource was not found.",
+              },
+            });
+          }
+          if (
+            error.code === "AUTHORIZATION_UNAVAILABLE" ||
+            error.code === "INVALID_CONTEXT"
+          ) {
+            return reply.code(503).send({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Policy service is unavailable.",
+              },
+            });
+          }
+          if (error.code === "INVALID_INPUT") {
+            return reply.code(400).send({
+              error: {
+                code: "INVALID_REQUEST",
+                message: "Request validation failed.",
+              },
+            });
+          }
+        }
+        if (error instanceof PolicyPostgresUnavailable) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.get(
+    "/v1/tenants/:tenantId/policies/:policyId/events",
+    async (request, reply) => {
+      const principal = await authenticate(request, reply);
+      if (principal === undefined) return;
+      if (dependencies.policyManagementService === undefined) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+
+      const params = validateRequest(PolicyDetailParamsSchema, request.params);
+      const query = validateRequest(PolicyEventListQuerySchema, request.query);
+      const actor = createPolicyActorContext(principal, params.tenantId);
+
+      try {
+        const page = await dependencies.policyManagementService.listEventPage(
+          actor,
+          params.policyId,
+          query.afterCursor,
+          query.limit,
+        );
+        const validatedPage = PolicyEventPageSchema.safeParse(page);
+        if (!validatedPage.success) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy event page validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        const response = z
+          .object({
+            tenantId: PolicyTenantParamsSchema.shape.tenantId,
+            policyId: PolicyDetailParamsSchema.shape.policyId,
+            ...PolicyEventPageSchema.shape,
+          })
+          .strict()
+          .superRefine((result, context) => {
+            if (
+              result.items.some(
+                (event) =>
+                  event.tenantId !== result.tenantId ||
+                  event.policyId !== result.policyId,
+              )
+            ) {
+              context.addIssue({
+                code: "custom",
+                path: ["items"],
+                message: "Policy events must match the requested scope.",
+              });
+            }
+          })
+          .safeParse({
+            tenantId: params.tenantId,
+            policyId: params.policyId,
+            ...validatedPage.data,
+          });
+        if (!response.success) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy event response validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        return reply.send(response.data);
+      } catch (error) {
+        if (error instanceof PolicyManagementError) {
+          if (
+            error.code === "AUTHORIZATION_DENIED" ||
+            error.code === "NOT_FOUND"
+          ) {
+            return reply.code(404).send({
+              error: {
+                code: "RESOURCE_NOT_FOUND",
+                message: "Tenant or resource was not found.",
+              },
+            });
+          }
+          if (
+            error.code === "AUTHORIZATION_UNAVAILABLE" ||
+            error.code === "INVALID_CONTEXT"
+          ) {
+            return reply.code(503).send({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Policy service is unavailable.",
+              },
+            });
+          }
+          if (error.code === "INVALID_INPUT") {
+            return reply.code(400).send({
+              error: {
+                code: "INVALID_REQUEST",
+                message: "Request validation failed.",
+              },
+            });
+          }
+        }
+        if (error instanceof PolicyPostgresUnavailable) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        throw error;
+      }
+    },
+  );
 
   app.post("/v1/tenants", async (request, reply) => {
     const principal = await authenticate(request, reply);

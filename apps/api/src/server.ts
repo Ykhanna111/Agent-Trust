@@ -1,21 +1,28 @@
 import { config as loadDotEnv } from "dotenv";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import {
   createIdentityAuthenticator,
   createJwtAccessTokenVerifier,
+  MembershipPolicyAuthorization,
 } from "@agenttrust/identity";
+import { PolicyManagementService } from "@agenttrust/policy-management";
 import {
   createPolicyPostgresIdentityRepository,
+  createPolicyPostgresRepository,
   createTenantPostgresRepository,
 } from "@agenttrust/policy-postgres";
 
 loadDotEnv({ path: fileURLToPath(new URL("../../../.env", import.meta.url)) });
 
 const config = loadConfig();
+const databaseConfigured =
+  typeof process.env.DATABASE_URL === "string" &&
+  process.env.DATABASE_URL.length > 0;
 const identityRepository =
-  config.authentication !== undefined && process.env.DATABASE_URL !== undefined
+  config.authentication !== undefined && databaseConfigured
     ? createPolicyPostgresIdentityRepository()
     : undefined;
 const identityAuthenticator =
@@ -28,19 +35,37 @@ const identityAuthenticator =
           : { repository: identityRepository }),
       });
 const tenantRepository =
-  config.authentication !== undefined && process.env.DATABASE_URL !== undefined
+  config.authentication !== undefined && databaseConfigured
     ? createTenantPostgresRepository()
     : undefined;
+const policyRepository =
+  config.authentication !== undefined && databaseConfigured
+    ? createPolicyPostgresRepository()
+    : undefined;
+const policyManagementService =
+  policyRepository === undefined
+    ? undefined
+    : new PolicyManagementService({
+        repository: policyRepository,
+        authorization: new MembershipPolicyAuthorization(),
+        policyIds: { nextPolicyId: () => `policy-${randomUUID()}` },
+        eventIds: { nextEventId: () => `event-${randomUUID()}` },
+        clock: { now: () => new Date() },
+      });
 const closeDependencies = async () => {
   await Promise.all([
     ...(identityRepository === undefined ? [] : [identityRepository.close()]),
     ...(tenantRepository === undefined ? [] : [tenantRepository.close()]),
+    ...(policyRepository === undefined ? [] : [policyRepository.close()]),
   ]);
 };
 const app = buildApp(
   {},
   {
     ...(identityAuthenticator === undefined ? {} : { identityAuthenticator }),
+    ...(policyManagementService === undefined
+      ? {}
+      : { policyManagementService }),
     ...(tenantRepository === undefined ? {} : { tenantRepository }),
     closeDependencies,
   },

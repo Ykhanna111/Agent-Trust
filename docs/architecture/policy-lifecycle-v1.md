@@ -12,9 +12,12 @@ back to management and no circular workspace dependency.
 The package defines the repository and authorization ports. The serialized
 in-memory adapter remains for fast tests, and `@agenttrust/policy-postgres`
 provides a durable PostgreSQL repository. Phase 1.4 adds verified-token
-identity resolution and database-backed policy membership authorization; no
-external provider is configured, and policy API routes, membership
-provisioning, an approval workflow, or runtime action enforcement do not exist.
+identity resolution and database-backed policy membership authorization.
+Phase 1.5 adds authenticated tenant creation and existing-identity membership
+administration routes. Phase 1.6 adds protected policy collection, summary,
+version, and lifecycle-event read routes. Policy mutation routes, an
+independent approval workflow, and runtime action enforcement do not exist.
+No external provider is configured.
 
 ## Definition and lifecycle metadata
 
@@ -147,13 +150,14 @@ completion of the platform audit/monitoring capability.
 ## Security limitations and future integration
 
 - JWT verification and database-backed policy authorization foundations exist;
-  no real external identity provider is configured, and policy operations are
-  not exposed as API routes.
+  no real external identity provider is configured. Protected read-only policy
+  routes are implemented; policy mutation operations are not exposed as API
+  routes.
 - No membership onboarding/provisioning API, MFA/step-up, comprehensive
   session lifecycle, or independent approval workflow exists.
 - There is no cryptographic content digest, independent reviewer/approval
   workflow, or comprehensive production audit store.
-- No public API exposes lifecycle methods, and no UI edits policies.
+- No public API exposes lifecycle mutation methods, and no UI edits policies.
 - No runtime agent/tool operation loads or evaluates these policies.
 - A missing active policy raises an explicit error. A future protected
   operation must fail closed rather than substitute an older or permissive

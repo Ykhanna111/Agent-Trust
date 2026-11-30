@@ -19,14 +19,24 @@ import {
   PolicyActorContextSchema,
   PolicyLifecycleEventSchema,
   PolicyLifecycleReasonSchema,
+  PolicyEventCursorSchema,
+  PolicyEventPageSchema,
+  PolicySummarySchema,
+  PolicySummaryPageSchema,
   PolicyTargetSchema,
+  PolicyVersionPageSchema,
   PolicyVersionRecordSchema,
   type PolicyActionInput,
   type PolicyActorContext,
   type PolicyLifecycleEvent,
   type PolicyLifecycleEventReason,
   type PolicyLifecycleReason,
+  type PolicyEventCursor,
+  type PolicyEventPage,
   type PolicyPermission,
+  type PolicySummary,
+  type PolicySummaryPage,
+  type PolicyVersionPage,
   type PolicyVersionRecord,
 } from "./schema.js";
 
@@ -773,6 +783,156 @@ export class PolicyManagementService {
     );
   }
 
+  async listVersionPage(
+    actorInput: unknown,
+    policyIdInput: unknown,
+    afterVersionNumberInput?: unknown,
+    limitInput: unknown = 50,
+  ): Promise<PolicyVersionPage> {
+    const actor = actorContext(actorInput);
+    const { policyId, versionNumber: afterVersionNumber } = policyTarget(
+      policyIdInput,
+      afterVersionNumberInput,
+    );
+    if (
+      typeof limitInput !== "number" ||
+      !Number.isInteger(limitInput) ||
+      limitInput < 1 ||
+      limitInput > 100
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+
+    return this.withAuthorization(
+      actor,
+      "policy:read",
+      policyId,
+      1,
+      async (transaction) => {
+        const aggregateRevision = await transaction.getAggregateRevision(
+          actor.tenantId,
+          policyId,
+        );
+        if (aggregateRevision === undefined) {
+          throw new PolicyManagementError("NOT_FOUND");
+        }
+        const page = await transaction.listVersionPage(
+          actor.tenantId,
+          policyId,
+          afterVersionNumber,
+          limitInput,
+        );
+        const parsed = PolicyVersionPageSchema.safeParse({
+          items: page.items.map((record) =>
+            versionRecord(
+              record,
+              actor.tenantId,
+              policyId,
+              record.lifecycle.versionNumber,
+            ),
+          ),
+          nextAfterVersionNumber: page.nextAfterVersionNumber,
+        });
+        if (!parsed.success || parsed.data.items.length > limitInput) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        if (
+          parsed.data.items.some(
+            (record) =>
+              afterVersionNumber !== undefined &&
+              record.lifecycle.versionNumber <= afterVersionNumber,
+          ) ||
+          (parsed.data.nextAfterVersionNumber !== null &&
+            parsed.data.items.length !== limitInput)
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        return parsed.data;
+      },
+    );
+  }
+
+  async listPolicySummaries(
+    actorInput: unknown,
+    afterPolicyIdInput?: unknown,
+    limitInput: unknown = 50,
+  ): Promise<PolicySummaryPage> {
+    const actor = actorContext(actorInput);
+    const cursor =
+      afterPolicyIdInput === undefined
+        ? undefined
+        : policyTarget(afterPolicyIdInput).policyId;
+    if (
+      typeof limitInput !== "number" ||
+      !Number.isInteger(limitInput) ||
+      limitInput < 1 ||
+      limitInput > 100
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+
+    return this.withAuthorization(
+      actor,
+      "policy:read",
+      undefined,
+      undefined,
+      async (transaction) => {
+        const page = await transaction.listPolicySummaries(
+          actor.tenantId,
+          cursor,
+          limitInput,
+        );
+        const parsed = PolicySummaryPageSchema.safeParse(page);
+        if (!parsed.success) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        if (
+          parsed.data.items.some(
+            (summary) => summary.tenantId !== actor.tenantId,
+          ) ||
+          parsed.data.items.length > limitInput ||
+          (parsed.data.nextAfterPolicyId !== null &&
+            parsed.data.items.length !== limitInput)
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        return parsed.data;
+      },
+    );
+  }
+
+  async getPolicySummary(
+    actorInput: unknown,
+    policyIdInput: unknown,
+  ): Promise<PolicySummary> {
+    const actor = actorContext(actorInput);
+    const { policyId } = policyTarget(policyIdInput);
+    return this.withAuthorization(
+      actor,
+      "policy:read",
+      policyId,
+      1,
+      async (transaction) => {
+        const summary = await transaction.getPolicySummary(
+          actor.tenantId,
+          policyId,
+        );
+        if (summary === undefined) {
+          throw new PolicyManagementError("NOT_FOUND");
+        }
+        const parsed = PolicySummarySchema.safeParse(summary);
+        if (
+          !parsed.success ||
+          parsed.data.tenantId !== actor.tenantId ||
+          parsed.data.policyId !== policyId
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        return parsed.data;
+      },
+    );
+  }
+
   async listEvents(
     actorInput: unknown,
     policyId: string,
@@ -785,6 +945,69 @@ export class PolicyManagementService {
       policyId,
       1,
       (transaction) => transaction.listEvents(actor.tenantId, policyId),
+    );
+  }
+
+  async listEventPage(
+    actorInput: unknown,
+    policyIdInput: unknown,
+    afterCursorInput?: unknown,
+    limitInput: unknown = 50,
+  ): Promise<PolicyEventPage> {
+    const actor = actorContext(actorInput);
+    const { policyId } = policyTarget(policyIdInput);
+    let cursor: PolicyEventCursor | undefined;
+    if (afterCursorInput !== undefined) {
+      const parsedCursor = PolicyEventCursorSchema.safeParse(afterCursorInput);
+      if (!parsedCursor.success) {
+        throw new PolicyManagementError("INVALID_INPUT");
+      }
+      cursor = parsedCursor.data;
+    }
+    if (
+      typeof limitInput !== "number" ||
+      !Number.isInteger(limitInput) ||
+      limitInput < 1 ||
+      limitInput > 100
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+
+    return this.withAuthorization(
+      actor,
+      "policy:read",
+      policyId,
+      1,
+      async (transaction) => {
+        const aggregateRevision = await transaction.getAggregateRevision(
+          actor.tenantId,
+          policyId,
+        );
+        if (aggregateRevision === undefined) {
+          throw new PolicyManagementError("NOT_FOUND");
+        }
+        const page = await transaction.listEventPage(
+          actor.tenantId,
+          policyId,
+          cursor?.timestamp,
+          cursor?.eventId,
+          limitInput,
+        );
+        const parsed = PolicyEventPageSchema.safeParse(page);
+        if (
+          !parsed.success ||
+          parsed.data.items.length > limitInput ||
+          (parsed.data.nextCursor !== null &&
+            parsed.data.items.length !== limitInput) ||
+          parsed.data.items.some(
+            (event) =>
+              event.tenantId !== actor.tenantId || event.policyId !== policyId,
+          )
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        return parsed.data;
+      },
     );
   }
 
@@ -930,8 +1153,8 @@ export class PolicyManagementService {
   private async withAuthorization<T>(
     actor: PolicyActorContext,
     permission: PolicyPermission,
-    policyId: string,
-    versionNumber: number,
+    policyId: string | undefined,
+    versionNumber: number | undefined,
     work: (transaction: PolicyRepositoryTransaction) => Promise<T>,
   ): Promise<T> {
     try {
@@ -943,7 +1166,7 @@ export class PolicyManagementService {
               {
                 permission,
                 tenantId: actor.tenantId,
-                policyId,
+                ...(policyId === undefined ? {} : { policyId }),
               },
               transaction,
             );
@@ -963,6 +1186,9 @@ export class PolicyManagementService {
         (error.code !== "AUTHORIZATION_DENIED" &&
           error.code !== "AUTHORIZATION_UNAVAILABLE")
       ) {
+        throw error;
+      }
+      if (policyId === undefined || versionNumber === undefined) {
         throw error;
       }
       const denied = error.code === "AUTHORIZATION_DENIED";

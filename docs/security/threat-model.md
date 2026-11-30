@@ -15,10 +15,12 @@ Fastify process with public `GET /health` and conditionally protected
 `GET /v1/me`, JWT verification with `jose`, identity and membership
 repositories, a PostgreSQL policy store, and a deterministic policy lifecycle.
 No external identity provider is configured, and the web application does not
-call the API. Policy management is not exposed as an API and does not control
-agent/tool execution. There is no membership provisioning, MFA/session
-service, approval service, agent registration, runtime interception, or
-comprehensive audit/monitoring system.
+call the API. Authenticated tenant and membership routes and protected
+tenant-scoped policy read routes exist; policy mutation APIs and agent/tool
+execution enforcement do not.
+There is no email/provider-driven membership onboarding, MFA/session service,
+approval service, agent registration, runtime interception, or comprehensive
+audit/monitoring system.
 
 The current material exposure includes the browser-served shell, the API
 listener if an operator exposes it, policy and identity records in configured
@@ -75,9 +77,9 @@ availability, authorization, accountability, and privacy.
 4. API startup parses `API_HOST` and `API_PORT`. Invalid input produces a
    generic configuration error. The configuration error text also mentions
    `NODE_ENV`, which is not part of the parsed schema.
-5. The API has a generic 404/500 response, a request-validation helper that is
-   not currently used by a product route, and Fastify log redaction for
-   authorization and cookie headers.
+5. The API has generic 404/500 responses, request validation on tenant and
+   membership routes, and Fastify log redaction for authorization and cookie
+   headers. Policy API request handling is not implemented.
 6. Workspace CI installs dependencies with the lockfile and runs formatting,
    lint, typecheck, unit tests, and builds. It does not deploy.
 
@@ -86,7 +88,7 @@ do not establish a configured production identity provider, complete
 authorization coverage, perimeter controls, availability controls, or a
 deployed security control plane.
 
-### Present after Phase 1.4
+### Present after Phase 1.5
 
 `packages/policy-engine` now provides a pure deterministic evaluator for
 strictly validated, versioned policy documents and action requests. It
@@ -97,19 +99,22 @@ Fastify endpoint, runtime adapter, or enforcement point. Its result is not an
 authorization token. The frontend remains disconnected from the API.
 
 The policy management service and `@agenttrust/policy-postgres` provide
-tenant-scoped durable versions and atomic lifecycle events. Forced RLS and
-restricted-role tests cover identity, membership, and policy data paths.
+tenant-scoped durable versions and atomic lifecycle events. Protected
+collection, summary-detail, version-history/detail, and lifecycle-event read
+routes use current membership authorization. Forced RLS and restricted-role
+tests cover identity, membership, and policy data paths.
 `@agenttrust/identity` verifies signed OIDC access tokens for exact configured
 issuer/audience values, resolves stable internal identities and database
 memberships, and binds policy authorization to the policy mutation transaction.
-The API exposes only protected `/v1/me` beyond health. No production issuer is
-configured; no policy route or membership administration route exists.
+The API exposes protected `/v1/me`, tenant/membership routes, and tenant-scoped
+policy read routes beyond health. No production issuer is configured; policy
+mutation routes are not implemented.
 
 ### Architecturally intended, not implemented
 
 Agent registration and evidence; agent identity and provenance; capability
-inventory; public policy authoring and approval; membership provisioning;
-session/MFA lifecycle; runtime integrations and interception; approval
+inventory; public policy authoring and approval; invitations and
+provider-driven membership provisioning; session/MFA lifecycle; runtime integrations and interception; approval
 workflows; comprehensive monitoring and auditing; a developer
 console/control plane; and organization/team governance. No data-flow or
 runtime enforcement claim for these capabilities is current.
@@ -183,36 +188,36 @@ Classification is the expected maximum sensitivity if the future asset exists.
 need. “Future” assets are not present in the current repository. Storage is
 stated only when observed; otherwise it is undecided.
 
-| ID   | Asset and description                                              | Owner / responsible component            | Class                   | I / A requirement   | Impact if compromised                                | Current location / status                                        |
-| ---- | ------------------------------------------------------------------ | ---------------------------------------- | ----------------------- | ------------------- | ---------------------------------------------------- | ---------------------------------------------------------------- |
-| A-01 | User accounts, identity attributes, and session state              | Identity service / tenant                | Confidential            | High / High         | Account takeover, privacy harm, unauthorized control | Internal identity records exist; no session service              |
-| A-02 | Organization, workspace, and membership records                    | Control plane / tenant                   | Confidential            | Critical / High     | Cross-tenant exposure or control                     | Tenant and membership records exist in PostgreSQL                |
-| A-03 | Password verifiers, federation secrets, recovery factors           | Identity service                         | Restricted              | Critical / High     | Identity compromise at scale                         | No password/session system; external JWT verification exists     |
-| A-04 | API keys, signing keys, OAuth tokens, integration credentials      | Credential broker / customer or platform | Restricted              | Critical / High     | Unauthorized API or agent actions                    | No product credentials; future                                   |
-| A-05 | Agent identity, registration, owner, provenance claims             | Registry / agent owner                   | Confidential            | Critical / High     | Impersonation and false trust decisions              | No registry; future                                              |
-| A-06 | Agent capabilities, tools, permission metadata                     | Registry / assessment service            | Confidential            | High / Medium       | Mis-scoped authorization and disclosure              | No agent metadata; future                                        |
-| A-07 | Policy source, compiled version, decision configuration            | Policy service / tenant                  | Confidential            | Critical / Critical | Unauthorized actions or denial of valid work         | PostgreSQL lifecycle store exists; no API or runtime enforcement |
-| A-08 | Permission grants, consent, delegation chains                      | Authorization service / tenant           | Restricted              | Critical / High     | Privilege escalation and confused deputy             | No grants or delegation; future                                  |
-| A-09 | Security findings, evidence, assessment reports                    | Assessment service / tenant              | Confidential            | High / Medium       | Exposure, false assessment, reputational harm        | No findings/evidence store; future                               |
-| A-10 | Audit events, decision records, security telemetry                 | Audit service / tenant                   | Confidential            | Critical / High     | Loss of accountability, privacy exposure             | No persistent audit/monitoring; future                           |
-| A-11 | Integration endpoints, webhook/configuration metadata              | Integration service / tenant             | Confidential            | High / High         | Traffic redirection or unauthorized calls            | No integration config; future                                    |
-| A-12 | Administrative controls, role bindings, break-glass records        | Control plane / platform operator        | Restricted              | Critical / High     | Platform-wide compromise                             | No admin console/roles; future                                   |
-| A-13 | Application source and security configuration                      | Repository maintainers                   | Internal                | Critical / High     | Backdoor, data theft, service compromise             | Workspace repository; present                                    |
-| A-14 | Dependency graph, build artifacts, provenance and release packages | Build/release pipeline                   | Internal                | Critical / High     | Supply-chain compromise                              | Lockfile, CI builds; no deployed artifact evidence               |
-| A-15 | Environment configuration and deployment secrets                   | Runtime operator                         | Restricted              | Critical / High     | Service, key, or data compromise                     | Local `.env.example` placeholders; deployment config unverified  |
-| A-16 | Backups, recovery keys, restore material                           | Operations / tenant                      | Restricted              | Critical / High     | Irrecoverable data loss or broad disclosure          | No backup/recovery system configured                             |
-| A-17 | Customer agent identity and provenance                             | Customer agent owner / registry          | Confidential            | High / Medium       | Spoofed agent and bad governance decisions           | No registry; future/customer-controlled                          |
-| A-18 | Agent instructions, configuration, system prompts                  | Customer agent owner                     | Confidential            | High / Medium       | Behavior manipulation or IP disclosure               | Not collected; future/conditional                                |
-| A-19 | Tool definitions, schemas, versions, endpoint bindings             | Customer / integration owner             | Confidential            | Critical / High     | Unauthorized or redirected operations                | No tools; conditional on integrations                            |
-| A-20 | Agent/provider API credentials                                     | Customer credential owner                | Restricted              | Critical / High     | Data theft or unauthorized operations                | Not collected; customer-owned/future broker                      |
-| A-21 | Agent data sources and connected business records                  | Customer data owner                      | Confidential/Restricted | Critical / High     | Data theft, privacy or business harm                 | Not accessed; conditional on integration                         |
-| A-22 | Agent context, memory, retrieved content                           | Customer agent owner                     | Confidential            | High / Medium       | Manipulation, disclosure, persistent poisoning       | Not accessed; conditional                                        |
-| A-23 | Agent-to-agent messages and identity assertions                    | Participating agent owners               | Confidential            | High / Medium       | Impersonation, instruction injection                 | No communication integration; future/conditional                 |
-| A-24 | Delegated privileges and approval decisions                        | Customer authorizer / policy service     | Restricted              | Critical / High     | Unbounded action or unauthorized consent             | No delegation/approval service; future                           |
-| A-25 | Tool-call request, decision context, and execution result          | Customer runtime / enforcement adapter   | Confidential/Restricted | Critical / High     | Unauthorized effects or sensitive disclosure         | No interception; conditional                                     |
-| A-26 | Human approval identity, rationale, and action binding             | Customer approver / approval service     | Confidential            | Critical / Medium   | Forged consent or repudiation                        | No approval flow; future                                         |
-| A-27 | External intelligence, model/provider response, reputation data    | Provider / assessment service            | Confidential            | High / Medium       | Poisoned assessment or data disclosure               | No provider integration; conditional                             |
-| A-28 | Service availability, queues, policy cache, and runtime state      | Platform operations / integration        | Internal/Confidential   | High / Critical     | Fail-open behavior or service outage                 | Only process state today; queues/cache future                    |
+| ID   | Asset and description                                              | Owner / responsible component            | Class                   | I / A requirement   | Impact if compromised                                | Current location / status                                                                       |
+| ---- | ------------------------------------------------------------------ | ---------------------------------------- | ----------------------- | ------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| A-01 | User accounts, identity attributes, and session state              | Identity service / tenant                | Confidential            | High / High         | Account takeover, privacy harm, unauthorized control | Internal identity records exist; no session service                                             |
+| A-02 | Organization, workspace, and membership records                    | Control plane / tenant                   | Confidential            | Critical / High     | Cross-tenant exposure or control                     | Tenant and membership records exist in PostgreSQL                                               |
+| A-03 | Password verifiers, federation secrets, recovery factors           | Identity service                         | Restricted              | Critical / High     | Identity compromise at scale                         | No password/session system; external JWT verification exists                                    |
+| A-04 | API keys, signing keys, OAuth tokens, integration credentials      | Credential broker / customer or platform | Restricted              | Critical / High     | Unauthorized API or agent actions                    | No product credentials; future                                                                  |
+| A-05 | Agent identity, registration, owner, provenance claims             | Registry / agent owner                   | Confidential            | Critical / High     | Impersonation and false trust decisions              | No registry; future                                                                             |
+| A-06 | Agent capabilities, tools, permission metadata                     | Registry / assessment service            | Confidential            | High / Medium       | Mis-scoped authorization and disclosure              | No agent metadata; future                                                                       |
+| A-07 | Policy source, compiled version, decision configuration            | Policy service / tenant                  | Confidential            | Critical / Critical | Unauthorized actions or denial of valid work         | Protected read API and PostgreSQL lifecycle store exist; no mutation API or runtime enforcement |
+| A-08 | Permission grants, consent, delegation chains                      | Authorization service / tenant           | Restricted              | Critical / High     | Privilege escalation and confused deputy             | No grants or delegation; future                                                                 |
+| A-09 | Security findings, evidence, assessment reports                    | Assessment service / tenant              | Confidential            | High / Medium       | Exposure, false assessment, reputational harm        | No findings/evidence store; future                                                              |
+| A-10 | Audit events, decision records, security telemetry                 | Audit service / tenant                   | Confidential            | Critical / High     | Loss of accountability, privacy exposure             | No persistent audit/monitoring; future                                                          |
+| A-11 | Integration endpoints, webhook/configuration metadata              | Integration service / tenant             | Confidential            | High / High         | Traffic redirection or unauthorized calls            | No integration config; future                                                                   |
+| A-12 | Administrative controls, role bindings, break-glass records        | Control plane / platform operator        | Restricted              | Critical / High     | Platform-wide compromise                             | No admin console/roles; future                                                                  |
+| A-13 | Application source and security configuration                      | Repository maintainers                   | Internal                | Critical / High     | Backdoor, data theft, service compromise             | Workspace repository; present                                                                   |
+| A-14 | Dependency graph, build artifacts, provenance and release packages | Build/release pipeline                   | Internal                | Critical / High     | Supply-chain compromise                              | Lockfile, CI builds; no deployed artifact evidence                                              |
+| A-15 | Environment configuration and deployment secrets                   | Runtime operator                         | Restricted              | Critical / High     | Service, key, or data compromise                     | Local `.env.example` placeholders; deployment config unverified                                 |
+| A-16 | Backups, recovery keys, restore material                           | Operations / tenant                      | Restricted              | Critical / High     | Irrecoverable data loss or broad disclosure          | No backup/recovery system configured                                                            |
+| A-17 | Customer agent identity and provenance                             | Customer agent owner / registry          | Confidential            | High / Medium       | Spoofed agent and bad governance decisions           | No registry; future/customer-controlled                                                         |
+| A-18 | Agent instructions, configuration, system prompts                  | Customer agent owner                     | Confidential            | High / Medium       | Behavior manipulation or IP disclosure               | Not collected; future/conditional                                                               |
+| A-19 | Tool definitions, schemas, versions, endpoint bindings             | Customer / integration owner             | Confidential            | Critical / High     | Unauthorized or redirected operations                | No tools; conditional on integrations                                                           |
+| A-20 | Agent/provider API credentials                                     | Customer credential owner                | Restricted              | Critical / High     | Data theft or unauthorized operations                | Not collected; customer-owned/future broker                                                     |
+| A-21 | Agent data sources and connected business records                  | Customer data owner                      | Confidential/Restricted | Critical / High     | Data theft, privacy or business harm                 | Not accessed; conditional on integration                                                        |
+| A-22 | Agent context, memory, retrieved content                           | Customer agent owner                     | Confidential            | High / Medium       | Manipulation, disclosure, persistent poisoning       | Not accessed; conditional                                                                       |
+| A-23 | Agent-to-agent messages and identity assertions                    | Participating agent owners               | Confidential            | High / Medium       | Impersonation, instruction injection                 | No communication integration; future/conditional                                                |
+| A-24 | Delegated privileges and approval decisions                        | Customer authorizer / policy service     | Restricted              | Critical / High     | Unbounded action or unauthorized consent             | No delegation/approval service; future                                                          |
+| A-25 | Tool-call request, decision context, and execution result          | Customer runtime / enforcement adapter   | Confidential/Restricted | Critical / High     | Unauthorized effects or sensitive disclosure         | No interception; conditional                                                                    |
+| A-26 | Human approval identity, rationale, and action binding             | Customer approver / approval service     | Confidential            | Critical / Medium   | Forged consent or repudiation                        | No approval flow; future                                                                        |
+| A-27 | External intelligence, model/provider response, reputation data    | Provider / assessment service            | Confidential            | High / Medium       | Poisoned assessment or data disclosure               | No provider integration; conditional                                                            |
+| A-28 | Service availability, queues, policy cache, and runtime state      | Platform operations / integration        | Internal/Confidential   | High / Critical     | Fail-open behavior or service outage                 | Only process state today; queues/cache future                                                   |
 
 ## Data classification and privacy
 
@@ -343,7 +348,7 @@ noted in “Current status.”
 
 #### TM-PLAT-001 — Unauthenticated API exposure and resource abuse
 
-- **Module:** API/network edge (CURRENT: `/health` and protected `/v1/me`; product APIs FUTURE).
+- **Module:** API/network edge (CURRENT: `/health`, identity and tenant/membership routes; policy API FUTURE).
 - **Actor / asset:** Unauthenticated attacker; listener availability and future API data.
 - **Prerequisite:** Network reachability; product endpoints would increase impact.
 - **Scenario / path:** Repeated requests or malformed/high-cost payloads reach an exposed listener; future routes without auth, size limits, or quotas permit probing, abuse, or exhaustion.
@@ -353,7 +358,7 @@ noted in “Current status.”
 - **Detect:** Edge/API rate and error metrics, abuse alerts, saturation monitoring.
 - **Recover:** Shed load, revoke abusive credentials, isolate route/tenant, restore capacity.
 - **Verify:** Unauthenticated route matrix, oversized request tests, rate/timeout/load tests.
-- **Current status:** No product API; `/health` is public and `/v1/me` requires a verified token when configured. Runtime host/network exposure is unverified; rate limits and broader abuse controls are not implemented.
+- **Current status:** `/health` is public; `/v1/me`, tenant/membership, and policy read routes require configured verified identity. Runtime host/network exposure is unverified; tenant-creation abuse controls, rate limits, and broader resource controls are not implemented.
 
 #### TM-PLAT-002 — User/session compromise and broken authorization
 
@@ -367,7 +372,7 @@ noted in “Current status.”
 - **Detect:** New-device/session anomalies, impossible access patterns, privilege-change alerts.
 - **Recover:** Revoke sessions/tokens, lock account, rotate affected credentials, investigate attributed events.
 - **Verify:** Authentication/session tests, horizontal/vertical authorization matrix, token replay/revocation tests.
-- **Current status:** Configurable OIDC access-token verification, internal identity mapping, memberships, fixed policy-role mapping, transaction-bound membership authorization, and protected `/v1/me` exist. No provider is configured; sessions, MFA, membership provisioning, and product API coverage are absent.
+- **Current status:** Configurable OIDC access-token verification, internal identity mapping, memberships, fixed policy-role mapping, transaction-bound membership authorization, protected `/v1/me`, tenant/membership routes, and policy read routes exist. No provider is configured; sessions, MFA, invitations, and policy mutation APIs are absent.
 - Phase 1.5 additionally implements explicit tenant creation and membership
   lifecycle routes. Authentication alone never creates a tenant or membership.
 
@@ -383,7 +388,7 @@ noted in “Current status.”
 - **Detect:** Cross-tenant access-denial telemetry and isolation canaries; alert on mismatched tenant/resource context.
 - **Recover:** Contain affected tenants, revoke sessions, identify accessed records, notify per incident obligations, correct and revalidate data.
 - **Verify:** Two-tenant negative tests across API, search, cache, background job, export, and backup restore.
-- **Current status:** Tenant, membership, and policy persistence use tenant-aware constraints, forced RLS, and restricted-role integration tests. Policy authorization is checked against active membership in the mutation transaction. Provider configuration, derived data paths, and production isolation validation remain absent.
+- **Current status:** Tenant, membership, and policy persistence use tenant-aware constraints, forced RLS, and restricted-role integration tests. Protected policy reads check current active membership in the same transaction as the tenant-scoped query. Policy mutation routes, provider configuration, derived data paths, and production isolation validation remain absent.
 
 #### TM-PLAT-004 — Policy manipulation or unsafe policy release
 
@@ -397,7 +402,7 @@ noted in “Current status.”
 - **Detect:** Append-only change records, diff alerts, policy-version/result correlation, drift checks.
 - **Recover:** Revert to verified version, invalidate cached decisions, revoke compromised editor identities, assess actions taken under affected version.
 - **Verify:** Adversarial policy tests, authorization matrix, tamper/version rollback tests, approver separation tests.
-- **Current status:** A deterministic evaluator, lifecycle service, PostgreSQL version store, immutable published definitions, atomic lifecycle events, and real concurrency tests exist. Phase 1.4 adds role authorization against current membership in the same transaction. No configured provider, independent approval workflow, API integration, or runtime enforcement exists.
+- **Current status:** A deterministic evaluator, lifecycle service, PostgreSQL version store, immutable published definitions, atomic lifecycle events, protected read API, and real concurrency/authorization tests exist. Policy reads authorize current membership in the same transaction. No configured provider, policy mutation API, independent approval workflow, or runtime enforcement exists.
 
 #### TM-PLAT-005 — Spoofed agent registration or provenance
 
@@ -495,7 +500,7 @@ noted in “Current status.”
 - **Detect:** Saturation/latency/queue metrics, dependency health, traffic anomalies, SLO alerts.
 - **Recover:** Shed load, isolate tenant/integration, scale/restore, preserve safe deny behavior and communicate status.
 - **Verify:** Load, burst, retry-storm, quota fairness, and degraded-dependency tests.
-- **Current status:** No rate limiting or resilience controls found; service exposes only a basic health route.
+- **Current status:** No rate limiting or resilience controls found; service exposes health, identity, and tenant/membership routes, but no policy or agent runtime service.
 
 #### TM-PLAT-012 — Administrative or integration endpoint misrouting/SSRF
 

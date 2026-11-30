@@ -5,10 +5,177 @@ import {
   createIdentityAuthenticator,
   type ActiveTenantMembership,
 } from "@agenttrust/identity";
+import {
+  PolicyManagementError,
+  type PolicyEventPage,
+  type PolicyLifecycleEvent,
+  type PolicySummary,
+  type PolicySummaryPage,
+  type PolicyVersionPage,
+  type PolicyVersionRecord,
+} from "@agenttrust/policy-management";
+import { PolicyPostgresUnavailable } from "@agenttrust/policy-postgres";
 import { buildApp } from "./app.js";
 
 describe("API application", () => {
   const apps: ReturnType<typeof buildApp>[] = [];
+  const principal = {
+    identityId: "identity-verified",
+    issuer: "https://issuer.example.test/",
+    subject: "subject-verified",
+    issuedAt: 1_800_000_000,
+    expiresAt: 1_800_000_600,
+    authenticationMethod: "oidc-bearer-jwt" as const,
+    memberships: [
+      {
+        tenantId: "tenant-1",
+        role: "viewer" as const,
+        status: "active" as const,
+      },
+    ],
+  };
+  const page: PolicySummaryPage = {
+    items: [
+      {
+        tenantId: "tenant-1",
+        policyId: "policy-a",
+        aggregateRevision: 3,
+        latestVersionNumber: 2,
+        activeVersionNumber: 2,
+      },
+    ],
+    nextAfterPolicyId: null,
+  };
+  const summary: PolicySummary = page.items[0]!;
+  const version: PolicyVersionRecord = {
+    definition: {
+      schemaVersion: "1",
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      policyVersion: "1",
+      name: "Read policy",
+      rules: [
+        {
+          ruleId: "allow-read",
+          effect: "ALLOW",
+          priority: 10,
+          match: {
+            agentIds: ["agent-1"],
+            toolNames: ["catalog"],
+            operations: ["read"],
+          },
+        },
+      ],
+    },
+    lifecycle: {
+      state: "draft",
+      versionNumber: 1,
+      revision: 1,
+      createdBy: "identity-verified",
+      lastModifiedBy: "identity-verified",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastModifiedAt: "2026-01-01T00:00:00.000Z",
+    },
+  };
+  const versionPage: PolicyVersionPage = {
+    items: [version],
+    nextAfterVersionNumber: null,
+  };
+  const secondVersion: PolicyVersionRecord = {
+    ...version,
+    definition: { ...version.definition, policyVersion: "2" },
+    lifecycle: { ...version.lifecycle, versionNumber: 2 },
+  };
+  const lifecycleEvents: PolicyLifecycleEvent[] = [
+    {
+      eventId: "event-a",
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      versionNumber: 1,
+      actorId: "identity-verified",
+      action: "POLICY_CREATED",
+      timestamp: "2026-01-01T00:00:00.000000Z",
+      outcome: "SUCCEEDED",
+      revision: 1,
+      aggregateRevision: 1,
+      reasonCode: "CREATED",
+    },
+    {
+      eventId: "event-b",
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      versionNumber: 2,
+      actorId: "identity-verified",
+      action: "VERSION_CREATED",
+      timestamp: "2026-01-01T00:00:00.000000Z",
+      outcome: "SUCCEEDED",
+      revision: 1,
+      aggregateRevision: 2,
+      reasonCode: "VERSION_CREATED",
+    },
+  ];
+  const eventPage: PolicyEventPage = {
+    items: lifecycleEvents,
+    nextCursor: null,
+  };
+
+  function authenticatedApp(
+    listPolicySummaries: (
+      actor: unknown,
+      afterPolicyId?: unknown,
+      limit?: unknown,
+    ) => Promise<PolicySummaryPage>,
+    getPolicySummary: (
+      actor: unknown,
+      policyId: string,
+    ) => Promise<PolicySummary> = async () => summary,
+    listVersionPage: (
+      actor: unknown,
+      policyId: string,
+      afterVersionNumber?: unknown,
+      limit?: unknown,
+    ) => Promise<PolicyVersionPage> = async () => ({
+      items: [],
+      nextAfterVersionNumber: null,
+    }),
+    getVersion: (
+      actor: unknown,
+      policyId: string,
+      versionNumber: number,
+    ) => Promise<PolicyVersionRecord> = async () => version,
+    listEventPage: (
+      actor: unknown,
+      policyId: string,
+      afterCursor?: unknown,
+      limit?: unknown,
+    ) => Promise<PolicyEventPage> = async () => ({
+      items: [],
+      nextCursor: null,
+    }),
+  ) {
+    const app = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader(value) {
+            if (value !== "Bearer valid-token") {
+              throw new AuthenticationRejected();
+            }
+            return principal;
+          },
+        },
+        policyManagementService: {
+          listPolicySummaries,
+          getPolicySummary,
+          listVersionPage,
+          getVersion,
+          listEventPage,
+        },
+      },
+    );
+    apps.push(app);
+    return app;
+  }
 
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
@@ -259,5 +426,923 @@ describe("API application", () => {
     });
     expect(offline.statusCode).toBe(503);
     expect(offline.body).not.toContain("valid-looking-token");
+  });
+
+  it("lists policy summaries using verified identity and the requested tenant", async () => {
+    const calls: Array<{
+      actor: unknown;
+      cursor: unknown;
+      limit: unknown;
+    }> = [];
+    const app = authenticatedApp(async (actor, cursor, limit) => {
+      calls.push({ actor, cursor, limit });
+      return page;
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: { authorization: "Bearer valid-token" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      tenantId: "tenant-1",
+      ...page,
+    });
+    expect(response.body).not.toContain("definition");
+    expect(calls).toEqual([
+      {
+        actor: { actorId: "identity-verified", tenantId: "tenant-1" },
+        cursor: undefined,
+        limit: 50,
+      },
+    ]);
+  });
+
+  it("passes validated custom pagination for subsequent pages", async () => {
+    const calls: Array<[unknown, unknown, unknown]> = [];
+    const app = authenticatedApp(async (actor, cursor, limit) => {
+      calls.push([actor, cursor, limit]);
+      return {
+        items: [],
+        nextAfterPolicyId: null,
+      };
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies?limit=7&afterPolicyId=policy-z",
+      headers: { authorization: "Bearer valid-token" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(calls).toEqual([
+      [{ actorId: "identity-verified", tenantId: "tenant-1" }, "policy-z", 7],
+    ]);
+  });
+
+  it("retrieves a policy summary using the verified identity and requested scope", async () => {
+    const calls: Array<[unknown, string]> = [];
+    const app = authenticatedApp(
+      async () => page,
+      async (actor, policyId) => {
+        calls.push([actor, policyId]);
+        return summary;
+      },
+    );
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a",
+      headers: { authorization: "Bearer valid-token" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(summary);
+    expect(response.body).not.toContain("definition");
+    expect(calls).toEqual([
+      [{ actorId: "identity-verified", tenantId: "tenant-1" }, "policy-a"],
+    ]);
+  });
+
+  it("lists policy versions with validated exclusive pagination and scope", async () => {
+    const calls: Array<[unknown, string, unknown, unknown]> = [];
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async (actor, policyId, afterVersionNumber, limit) => {
+        calls.push([actor, policyId, afterVersionNumber, limit]);
+        return { items: [secondVersion], nextAfterVersionNumber: null };
+      },
+    );
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/versions?limit=1&afterVersionNumber=1",
+      headers: { authorization: "Bearer valid-token" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      items: [secondVersion],
+      nextAfterVersionNumber: null,
+    });
+    expect(response.body).not.toContain("nextAfterPolicyId");
+    expect(calls).toEqual([
+      [
+        { actorId: "identity-verified", tenantId: "tenant-1" },
+        "policy-a",
+        1,
+        1,
+      ],
+    ]);
+  });
+
+  it("uses the documented default policy-version page size", async () => {
+    const calls: Array<[unknown, string, unknown, unknown]> = [];
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async (actor, policyId, afterVersionNumber, limit) => {
+        calls.push([actor, policyId, afterVersionNumber, limit]);
+        return { items: [], nextAfterVersionNumber: null };
+      },
+    );
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/versions",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      items: [],
+      nextAfterVersionNumber: null,
+    });
+    expect(calls).toEqual([
+      [
+        { actorId: "identity-verified", tenantId: "tenant-1" },
+        "policy-a",
+        undefined,
+        50,
+      ],
+    ]);
+  });
+
+  it("rejects malformed version-list paths, cursors, limits and unknown query fields", async () => {
+    let serviceCalls = 0;
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => {
+        serviceCalls += 1;
+        return versionPage;
+      },
+    );
+    for (const url of [
+      "/v1/tenants/bad%20tenant/policies/policy-a/versions",
+      "/v1/tenants/tenant-1/policies/bad%20policy/versions",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?limit=0",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?limit=101",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?limit=01",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?afterVersionNumber=0",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?afterVersionNumber=1.5",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?afterVersionNumber=2147483648",
+      "/v1/tenants/tenant-1/policies/policy-a/versions?role=owner",
+    ]) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    }
+    expect(serviceCalls).toBe(0);
+  });
+
+  it("retrieves a version record and validates tenant, policy, and version number", async () => {
+    const calls: Array<[unknown, string, number]> = [];
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => versionPage,
+      async (actor, policyId, versionNumber) => {
+        calls.push([actor, policyId, versionNumber]);
+        return version;
+      },
+    );
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/versions/1",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(version);
+    expect(calls).toEqual([
+      [{ actorId: "identity-verified", tenantId: "tenant-1" }, "policy-a", 1],
+    ]);
+
+    for (const url of [
+      "/v1/tenants/tenant-1/policies/policy-a/versions/0",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/01",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/1.5",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/2147483648",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/1?actorId=caller",
+    ]) {
+      const invalid = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(invalid.statusCode).toBe(400);
+    }
+  });
+
+  it("maps version denials and dependency failures to safe responses", async () => {
+    const denied = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_DENIED");
+      },
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_DENIED");
+      },
+    );
+    const unavailable = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_UNAVAILABLE");
+      },
+      async () => {
+        throw new PolicyPostgresUnavailable();
+      },
+    );
+    const databaseUnavailable = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => {
+        throw new PolicyPostgresUnavailable();
+      },
+      async () => {
+        throw new PolicyPostgresUnavailable();
+      },
+    );
+    const missingVersion = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => {
+        throw new PolicyManagementError("NOT_FOUND");
+      },
+      async () => {
+        throw new PolicyManagementError("NOT_FOUND");
+      },
+    );
+    for (const route of [
+      "/v1/tenants/tenant-1/policies/policy-secret/versions",
+      "/v1/tenants/tenant-1/policies/policy-secret/versions/1",
+    ]) {
+      const noCredentials = await denied.inject({ method: "GET", url: route });
+      expect(noCredentials.statusCode).toBe(401);
+      const invalidCredentials = await denied.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer invalid-token" },
+      });
+      expect(invalidCredentials.statusCode).toBe(401);
+      const forbidden = await denied.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(forbidden.statusCode).toBe(404);
+      expect(forbidden.body).not.toContain("policy-secret");
+      const notFound = await missingVersion.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(notFound.statusCode).toBe(404);
+      expect(notFound.body).not.toContain("policy-secret");
+      const offline = await unavailable.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(offline.statusCode).toBe(503);
+      expect(offline.body).not.toContain("policy-secret");
+      const databaseOffline = await databaseUnavailable.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(databaseOffline.statusCode).toBe(503);
+      expect(databaseOffline.body).not.toContain("policy-secret");
+    }
+
+    const malformedResult = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({
+        items: [
+          {
+            ...version,
+            definition: { ...version.definition, tenantId: "tenant-foreign" },
+          },
+        ],
+        nextAfterVersionNumber: 1,
+      }),
+      async () => ({
+        ...version,
+        definition: { ...version.definition, tenantId: "tenant-foreign" },
+      }),
+    );
+    const badHistory = await malformedResult.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/versions",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(badHistory.statusCode).toBe(500);
+    expect(badHistory.body).not.toContain("tenant-foreign");
+    const badDetail = await malformedResult.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/versions/1",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(badDetail.statusCode).toBe(500);
+    expect(badDetail.body).not.toContain("tenant-foreign");
+
+    const missingService = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            return principal;
+          },
+        },
+      },
+    );
+    apps.push(missingService);
+    for (const route of [
+      "/v1/tenants/tenant-1/policies/policy-a/versions",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/1",
+    ]) {
+      const response = await missingService.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(503);
+    }
+  });
+
+  it("retrieves lifecycle events in cursor order with the documented response", async () => {
+    const calls: Array<[unknown, string, unknown, unknown]> = [];
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async (actor, policyId, afterCursor, limit) => {
+        calls.push([actor, policyId, afterCursor, limit]);
+        if (afterCursor === undefined) {
+          return {
+            items: [lifecycleEvents[0]!],
+            nextCursor: {
+              timestamp: lifecycleEvents[0]!.timestamp,
+              eventId: lifecycleEvents[0]!.eventId,
+            },
+          };
+        }
+        return { items: [lifecycleEvents[1]!], nextCursor: null };
+      },
+    );
+    const first = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/events?limit=1",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      items: [lifecycleEvents[0]],
+      nextCursor: {
+        timestamp: lifecycleEvents[0]!.timestamp,
+        eventId: lifecycleEvents[0]!.eventId,
+      },
+    });
+    const cursor = new URLSearchParams({
+      afterTimestamp: lifecycleEvents[0]!.timestamp,
+      afterEventId: lifecycleEvents[0]!.eventId,
+      limit: "1",
+    });
+    const second = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/tenant-1/policies/policy-a/events?${cursor.toString()}`,
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toEqual({
+      tenantId: "tenant-1",
+      policyId: "policy-a",
+      items: [lifecycleEvents[1]],
+      nextCursor: null,
+    });
+    expect(calls).toEqual([
+      [
+        { actorId: "identity-verified", tenantId: "tenant-1" },
+        "policy-a",
+        undefined,
+        1,
+      ],
+      [
+        { actorId: "identity-verified", tenantId: "tenant-1" },
+        "policy-a",
+        {
+          timestamp: lifecycleEvents[0]!.timestamp,
+          eventId: lifecycleEvents[0]!.eventId,
+        },
+        1,
+      ],
+    ]);
+  });
+
+  it("uses the documented default event page size", async () => {
+    let receivedLimit: unknown;
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async (_actor, _policyId, _cursor, limit) => {
+        receivedLimit = limit;
+        return eventPage;
+      },
+    );
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/events",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(receivedLimit).toBe(50);
+  });
+
+  it("rejects malformed lifecycle-event paths, cursors, page sizes, and extra query fields", async () => {
+    let serviceCalls = 0;
+    const app = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => {
+        serviceCalls += 1;
+        return eventPage;
+      },
+    );
+    for (const url of [
+      "/v1/tenants/bad%20tenant/policies/policy-a/events",
+      "/v1/tenants/tenant-1/policies/bad%20policy/events",
+      "/v1/tenants/tenant-1/policies/policy-a/events?limit=0",
+      "/v1/tenants/tenant-1/policies/policy-a/events?limit=101",
+      "/v1/tenants/tenant-1/policies/policy-a/events?limit=01",
+      "/v1/tenants/tenant-1/policies/policy-a/events?afterTimestamp=2026-01-01T00%3A00%3A00.000Z",
+      "/v1/tenants/tenant-1/policies/policy-a/events?afterEventId=event-a",
+      "/v1/tenants/tenant-1/policies/policy-a/events?afterTimestamp=bad&afterEventId=event-a",
+      "/v1/tenants/tenant-1/policies/policy-a/events?afterTimestamp=2026-01-01T00%3A00%3A00Z&afterEventId=bad%20event",
+      "/v1/tenants/tenant-1/policies/policy-a/events?role=owner",
+    ]) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    }
+    expect(serviceCalls).toBe(0);
+  });
+
+  it("fails closed and returns generic event errors without leaking identifiers", async () => {
+    const denied = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_DENIED");
+      },
+    );
+    const missingPolicy = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => {
+        throw new PolicyManagementError("NOT_FOUND");
+      },
+    );
+    const unavailable = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => {
+        throw new PolicyPostgresUnavailable();
+      },
+    );
+    const authorizationUnavailable = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_UNAVAILABLE");
+      },
+    );
+    for (const [app, statusCode] of [
+      [denied, 404],
+      [missingPolicy, 404],
+      [unavailable, 503],
+      [authorizationUnavailable, 503],
+    ] as const) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies/policy-secret/events",
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(statusCode);
+      expect(response.body).not.toContain("policy-secret");
+      expect(response.body).not.toContain("event-a");
+    }
+    for (const authorization of [undefined, "Bearer invalid-token"]) {
+      const response = await denied.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies/policy-a/events",
+        ...(authorization === undefined ? {} : { headers: { authorization } }),
+      });
+      expect(response.statusCode).toBe(401);
+    }
+
+    const authenticationUnavailable = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            throw new AuthenticationUnavailable();
+          },
+        },
+        policyManagementService: {
+          listPolicySummaries: async () => page,
+          getPolicySummary: async () => summary,
+          listVersionPage: async () => versionPage,
+          getVersion: async () => version,
+          listEventPage: async () => eventPage,
+        },
+      },
+    );
+    apps.push(authenticationUnavailable);
+    const unavailableAuthenticationResponse =
+      await authenticationUnavailable.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies/policy-a/events",
+        headers: { authorization: "Bearer valid-token" },
+      });
+    expect(unavailableAuthenticationResponse.statusCode).toBe(503);
+
+    const malformedResult = authenticatedApp(
+      async () => page,
+      async () => summary,
+      async () => ({ items: [], nextAfterVersionNumber: null }),
+      async () => version,
+      async () => ({
+        items: [
+          {
+            ...lifecycleEvents[0]!,
+            tenantId: "tenant-foreign",
+            eventId: "event-secret",
+          },
+        ],
+        nextCursor: null,
+      }),
+    );
+    const invalid = await malformedResult.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/events",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(invalid.statusCode).toBe(500);
+    expect(invalid.body).not.toContain("tenant-foreign");
+    expect(invalid.body).not.toContain("event-secret");
+
+    const missingService = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            return principal;
+          },
+        },
+      },
+    );
+    apps.push(missingService);
+    const unavailableService = await missingService.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a/events",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(unavailableService.statusCode).toBe(503);
+  });
+
+  it("rejects malformed detail identifiers and unsupported query properties", async () => {
+    let serviceCalls = 0;
+    const app = authenticatedApp(
+      async () => page,
+      async () => {
+        serviceCalls += 1;
+        return summary;
+      },
+    );
+    for (const url of [
+      "/v1/tenants/bad%20tenant/policies/policy-a/versions/1",
+      "/v1/tenants/tenant-1/policies/bad%20policy/versions/1",
+      "/v1/tenants/bad%20tenant/policies/policy-a",
+      "/v1/tenants/tenant-1/policies/bad%20policy",
+      "/v1/tenants/tenant-1/policies/policy-a?role=owner",
+    ]) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    }
+    const collectionPath = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(collectionPath.statusCode).toBe(200);
+    expect(serviceCalls).toBe(0);
+  });
+
+  it("requires authentication and hides denied or missing policy details", async () => {
+    let serviceCalls = 0;
+    const denied = authenticatedApp(
+      async () => page,
+      async () => {
+        serviceCalls += 1;
+        throw new PolicyManagementError("AUTHORIZATION_DENIED");
+      },
+    );
+    const missing = authenticatedApp(
+      async () => page,
+      async () => {
+        throw new PolicyManagementError("NOT_FOUND");
+      },
+    );
+    for (const app of [denied, missing]) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies/policy-secret",
+        headers:
+          app === denied
+            ? { authorization: "Bearer valid-token" }
+            : { authorization: "Bearer invalid-token" },
+      });
+      if (app === missing) {
+        expect(response.statusCode).toBe(401);
+      } else {
+        expect(response.statusCode).toBe(404);
+        expect(response.body).not.toContain("policy-secret");
+      }
+    }
+    const unauthenticated = await denied.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a",
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+    expect(serviceCalls).toBe(1);
+  });
+
+  it("rejects summary leakage and maps detail dependency failures safely", async () => {
+    const foreignSummary = authenticatedApp(
+      async () => page,
+      async () => ({
+        ...summary,
+        tenantId: "tenant-foreign",
+        policyId: "policy-foreign",
+      }),
+    );
+    const authorizationUnavailable = authenticatedApp(
+      async () => page,
+      async () => {
+        throw new PolicyManagementError("AUTHORIZATION_UNAVAILABLE");
+      },
+    );
+    const persistenceUnavailable = authenticatedApp(
+      async () => page,
+      async () => {
+        throw new PolicyPostgresUnavailable();
+      },
+    );
+    const unexpected = authenticatedApp(
+      async () => page,
+      async () => {
+        throw new Error("sensitive database detail");
+      },
+    );
+
+    const leakage = await foreignSummary.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(leakage.statusCode).toBe(500);
+    expect(leakage.body).not.toContain("tenant-foreign");
+    expect(leakage.body).not.toContain("policy-foreign");
+
+    for (const app of [authorizationUnavailable, persistenceUnavailable]) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies/policy-a",
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(503);
+    }
+    const internalError = await unexpected.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(internalError.statusCode).toBe(500);
+    expect(internalError.body).not.toContain("sensitive database detail");
+  });
+
+  it("rejects malformed or unknown query and path values", async () => {
+    let serviceCalls = 0;
+    const app = authenticatedApp(async () => {
+      serviceCalls += 1;
+      return page;
+    });
+    const invalidUrls = [
+      "/v1/tenants/tenant-1/policies?limit=0",
+      "/v1/tenants/tenant-1/policies?limit=101",
+      "/v1/tenants/tenant-1/policies?limit=1.5",
+      "/v1/tenants/tenant-1/policies?limit=01",
+      "/v1/tenants/tenant-1/policies?afterPolicyId=bad%20cursor",
+      "/v1/tenants/tenant-1/policies?actorId=caller&role=owner",
+      "/v1/tenants/bad%20tenant/policies",
+    ];
+
+    for (const url of invalidUrls) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        error: {
+          code: "INVALID_REQUEST",
+          message: "Request validation failed.",
+        },
+      });
+    }
+    expect(serviceCalls).toBe(0);
+  });
+
+  it("requires authentication and reports inaccessible tenants generically", async () => {
+    let serviceCalls = 0;
+    const app = authenticatedApp(async () => {
+      serviceCalls += 1;
+      throw new PolicyManagementError("AUTHORIZATION_DENIED");
+    });
+    const missing = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+    });
+    expect(missing.statusCode).toBe(401);
+    expect(missing.json().error.code).toBe("UNAUTHENTICATED");
+
+    const invalid = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: { authorization: "Bearer invalid-token" },
+    });
+    expect(invalid.statusCode).toBe(401);
+
+    const inaccessible = await app.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-2/policies",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(inaccessible.statusCode).toBe(404);
+    expect(inaccessible.json()).toEqual({
+      error: {
+        code: "RESOURCE_NOT_FOUND",
+        message: "Tenant or resource was not found.",
+      },
+    });
+    expect(serviceCalls).toBe(1);
+  });
+
+  it("fails closed for missing service, unavailable authorization, and unavailable persistence", async () => {
+    const missingService = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            return principal;
+          },
+        },
+      },
+    );
+    const authorizationUnavailable = authenticatedApp(async () => {
+      throw new PolicyManagementError("AUTHORIZATION_UNAVAILABLE");
+    });
+    const persistenceUnavailable = authenticatedApp(async () => {
+      throw new PolicyPostgresUnavailable();
+    });
+    const authenticationUnavailable = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            throw new AuthenticationUnavailable();
+          },
+        },
+        policyManagementService: {
+          async listPolicySummaries() {
+            return page;
+          },
+          async getPolicySummary() {
+            return summary;
+          },
+          async listVersionPage() {
+            return { items: [], nextAfterVersionNumber: null };
+          },
+          async getVersion() {
+            return version;
+          },
+          async listEventPage() {
+            return eventPage;
+          },
+        },
+      },
+    );
+    apps.push(missingService, authenticationUnavailable);
+
+    const missingDetailService = await missingService.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies/policy-a",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(missingDetailService.statusCode).toBe(503);
+    for (const route of [
+      "/v1/tenants/tenant-1/policies/policy-a/versions",
+      "/v1/tenants/tenant-1/policies/policy-a/versions/1",
+    ]) {
+      const missingVersionService = await missingService.inject({
+        method: "GET",
+        url: route,
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(missingVersionService.statusCode).toBe(503);
+    }
+
+    for (const app of [
+      missingService,
+      authorizationUnavailable,
+      persistenceUnavailable,
+      authenticationUnavailable,
+    ]) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/tenants/tenant-1/policies",
+        headers: { authorization: "Bearer valid-token" },
+      });
+      expect(response.statusCode).toBe(503);
+      expect(response.json().error.code).toMatch(
+        /^(SERVICE_UNAVAILABLE|AUTHENTICATION_UNAVAILABLE)$/,
+      );
+    }
+  });
+
+  it("does not return or leak malformed service results or unexpected errors", async () => {
+    const malformed = authenticatedApp(async () => ({
+      items: [
+        {
+          ...page.items[0]!,
+          tenantId: "tenant-foreign",
+        },
+      ],
+      nextAfterPolicyId: null,
+    }));
+    const failed = authenticatedApp(async () => {
+      throw new Error("sensitive SQL and policy details");
+    });
+
+    const invalidResult = await malformed.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(invalidResult.statusCode).toBe(500);
+    expect(invalidResult.body).not.toContain("tenant-foreign");
+
+    const internalError = await failed.inject({
+      method: "GET",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: { authorization: "Bearer valid-token" },
+    });
+    expect(internalError.statusCode).toBe(500);
+    expect(internalError.body).not.toContain("sensitive SQL");
   });
 });

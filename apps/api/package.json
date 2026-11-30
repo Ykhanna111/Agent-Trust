@@ -12,6 +12,7 @@
   "dependencies": {
     "@agenttrust/contracts": "workspace:*",
     "@agenttrust/identity": "workspace:*",
+    "@agenttrust/policy-management": "workspace:*",
     "@agenttrust/policy-postgres": "workspace:*",
     "dotenv": "16.6.1",
     "fastify": "5.12.8",

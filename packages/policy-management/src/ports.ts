@@ -1,7 +1,11 @@
 import type {
   PolicyActorContext,
+  PolicyEventPage,
   PolicyLifecycleEvent,
   PolicyPermission,
+  PolicySummary,
+  PolicySummaryPage,
+  PolicyVersionPage,
   PolicyVersionRecord,
 } from "./schema.js";
 
@@ -84,6 +88,15 @@ export type DisableActiveVersionCommand = {
 };
 
 export interface PolicyRepositoryTransaction extends PolicyAuthorizationTransaction {
+  getPolicySummary(
+    tenantId: string,
+    policyId: string,
+  ): Promise<PolicySummary | undefined>;
+  listPolicySummaries(
+    tenantId: string,
+    afterPolicyId: string | undefined,
+    limit: number,
+  ): Promise<PolicySummaryPage>;
   getAggregateRevision(
     tenantId: string,
     policyId: string,
@@ -97,6 +110,12 @@ export interface PolicyRepositoryTransaction extends PolicyAuthorizationTransact
     tenantId: string,
     policyId: string,
   ): Promise<PolicyVersionRecord[]>;
+  listVersionPage(
+    tenantId: string,
+    policyId: string,
+    afterVersionNumber: number | undefined,
+    limit: number,
+  ): Promise<PolicyVersionPage>;
   getActiveVersion(
     tenantId: string,
     policyId: string,
@@ -111,6 +130,13 @@ export interface PolicyRepositoryTransaction extends PolicyAuthorizationTransact
     tenantId: string,
     policyId: string,
   ): Promise<PolicyLifecycleEvent[]>;
+  listEventPage(
+    tenantId: string,
+    policyId: string,
+    afterTimestamp: string | undefined,
+    afterEventId: string | undefined,
+    limit: number,
+  ): Promise<PolicyEventPage>;
 }
 
 /**

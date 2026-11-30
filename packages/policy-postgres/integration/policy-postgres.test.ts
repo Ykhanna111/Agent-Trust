@@ -95,13 +95,14 @@ function newService(
   authorization: PolicyAuthorizationPort = new TestPolicyAuthorization(
     allPermissions,
   ),
+  now: () => Date = () => new Date(),
 ): PolicyManagementService {
   return new PolicyManagementService({
     repository: repo,
     authorization,
     policyIds: { nextPolicyId: () => policyId },
     eventIds: { nextEventId: eventId },
-    clock: { now: () => new Date() },
+    clock: { now },
   });
 }
 
@@ -160,6 +161,973 @@ integrationSuite("PostgreSQL policy repository", () => {
     await repository?.close();
     await appPool?.end();
     await migrationPool?.end();
+  });
+
+  it("lists authorized tenant-scoped summaries with bounded keyset pages", async () => {
+    const tenantA = `tenant-${randomUUID()}`;
+    const tenantB = `tenant-${randomUUID()}`;
+    const principals = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        identityRepository!.resolveVerifiedExternalIdentity(externalIdentity()),
+      ),
+    );
+    const otherTenantOwner =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenants (tenant_id, status)
+       VALUES ($1, 'active'), ($2, 'active')`,
+      [tenantA, tenantB],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ${principals
+         .map(
+           (_, index) =>
+             `($1, $${index + 2}, '${
+               [
+                 "owner",
+                 "admin",
+                 "policy_manager",
+                 "developer",
+                 "auditor",
+                 "viewer",
+               ][index]
+             }', 'active', 1, now(), now())`,
+         )
+         .join(", ")},
+              ($${principals.length + 2}, $${principals.length + 3},
+               'owner', 'active', 1, now(), now())`,
+      [
+        tenantA,
+        ...principals.map((principal) => principal.identityId),
+        tenantB,
+        otherTenantOwner.identityId,
+      ],
+    );
+
+    const ownerActor = createPolicyActorContext(principals[0]!, tenantA);
+    const draftService = newService(
+      repository!,
+      "policy-aaa-summary-fixture",
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    const draftOnly = await draftService.createPolicy(
+      ownerActor,
+      policyInput("Draft only"),
+    );
+
+    const versionedService = newService(
+      repository!,
+      "policy-bbb-summary-fixture",
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    const versioned = await versionedService.createPolicy(
+      ownerActor,
+      policyInput("Superseded version"),
+    );
+    await versionedService.publish(
+      ownerActor,
+      versioned.definition.policyId,
+      1,
+      1,
+      1,
+    );
+    await versionedService.createVersion(
+      ownerActor,
+      versioned.definition.policyId,
+      1,
+      2,
+    );
+    await versionedService.publish(
+      ownerActor,
+      versioned.definition.policyId,
+      2,
+      1,
+      3,
+    );
+
+    const disabledService = newService(
+      repository!,
+      "policy-ccc-summary-fixture",
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    const disabled = await disabledService.createPolicy(
+      ownerActor,
+      policyInput("Disabled"),
+    );
+    const activeDisabled = await disabledService.publish(
+      ownerActor,
+      disabled.definition.policyId,
+      1,
+      1,
+      1,
+    );
+    await disabledService.disable(
+      ownerActor,
+      disabled.definition.policyId,
+      1,
+      activeDisabled.lifecycle.revision,
+      2,
+      "SECURITY_CONCERN",
+    );
+
+    const otherTenantService = newService(
+      repository!,
+      "policy-zzz-other-tenant",
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    await otherTenantService.createPolicy(
+      createPolicyActorContext(otherTenantOwner, tenantB),
+      policyInput("Other tenant"),
+    );
+
+    const expectedIds = [
+      draftOnly.definition.policyId,
+      versioned.definition.policyId,
+      disabled.definition.policyId,
+    ].sort();
+    const allRolePages: string[][] = [];
+    for (const principal of principals) {
+      const service = newService(
+        repository!,
+        `unused-${randomUUID()}`,
+        () => `event-${randomUUID()}`,
+        new MembershipPolicyAuthorization(),
+      );
+      const listActor = createPolicyActorContext(principal, tenantA);
+      const firstPage = await service.listPolicySummaries(
+        listActor,
+        undefined,
+        2,
+      );
+      const secondPage = await service.listPolicySummaries(
+        listActor,
+        firstPage.nextAfterPolicyId,
+        2,
+      );
+      const ids = [
+        ...firstPage.items.map((item) => item.policyId),
+        ...secondPage.items.map((item) => item.policyId),
+      ];
+      expect(ids).toEqual(expectedIds);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(
+        [...firstPage.items, ...secondPage.items].every(
+          (summary) => summary.tenantId === tenantA,
+        ),
+      ).toBe(true);
+      allRolePages.push(ids);
+    }
+    expect(
+      allRolePages.every((ids) => ids.join(",") === expectedIds.join(",")),
+    ).toBe(true);
+
+    const readerService = newService(
+      repository!,
+      `unused-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+      new MembershipPolicyAuthorization(),
+    );
+    const draftSummary = await readerService.listPolicySummaries(
+      ownerActor,
+      undefined,
+      1,
+    );
+    expect(draftSummary.items[0]).toMatchObject({
+      tenantId: tenantA,
+      policyId: expectedIds[0],
+      aggregateRevision: 1,
+      latestVersionNumber: 1,
+      activeVersionNumber: null,
+    });
+
+    const versionedSummary = (
+      await readerService.listPolicySummaries(ownerActor, expectedIds[0], 2)
+    ).items.find(
+      (summary) => summary.policyId === versioned.definition.policyId,
+    );
+    expect(versionedSummary).toMatchObject({
+      policyId: versioned.definition.policyId,
+      aggregateRevision: 4,
+      latestVersionNumber: 2,
+      activeVersionNumber: 2,
+    });
+    expect(
+      (
+        await versionedService.listVersions(
+          ownerActor,
+          versioned.definition.policyId,
+        )
+      )[0]?.lifecycle.state,
+    ).toBe("superseded");
+    const disabledVersions = await disabledService.listVersions(
+      ownerActor,
+      disabled.definition.policyId,
+    );
+    expect(disabledVersions[0]?.lifecycle.state).toBe("disabled");
+
+    const pageBeforeConcurrentCreate = await readerService.listPolicySummaries(
+      ownerActor,
+      undefined,
+      2,
+    );
+    const concurrentId = "policy-mmm-created-between-pages";
+    await newService(
+      repository!,
+      concurrentId,
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    ).createPolicy(ownerActor, policyInput("Created between pages"));
+    const pageAfterConcurrentCreate = await readerService.listPolicySummaries(
+      ownerActor,
+      pageBeforeConcurrentCreate.nextAfterPolicyId,
+      100,
+    );
+    expect(
+      pageAfterConcurrentCreate.items.some(
+        (summary) => summary.policyId === concurrentId,
+      ),
+    ).toBe(true);
+
+    const noMembership =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await expect(
+      readerService.listPolicySummaries(
+        createPolicyActorContext(noMembership, tenantA),
+      ),
+    ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+    await expect(
+      readerService.listPolicySummaries(
+        createPolicyActorContext(principals[0]!, tenantB),
+      ),
+    ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+
+    for (const status of ["suspended", "revoked"] as const) {
+      const principal =
+        await identityRepository!.resolveVerifiedExternalIdentity(
+          externalIdentity(),
+        );
+      await migrationPool!.query(
+        `INSERT INTO tenant_memberships
+          (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+         VALUES ($1, $2, 'viewer', $3, 1, now(), now())`,
+        [tenantA, principal.identityId, status],
+      );
+      await expect(
+        readerService.listPolicySummaries(
+          createPolicyActorContext(principal, tenantA),
+        ),
+      ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+    }
+
+    const inactiveIdentity =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'viewer', 'active', 1, now(), now())`,
+      [tenantA, inactiveIdentity.identityId],
+    );
+    await migrationPool!.query(
+      "UPDATE external_identities SET status = 'suspended' WHERE identity_id = $1",
+      [inactiveIdentity.identityId],
+    );
+    await expect(
+      readerService.listPolicySummaries(
+        createPolicyActorContext(inactiveIdentity, tenantA),
+      ),
+    ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+
+    const revokedIdentity =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'viewer', 'active', 1, now(), now())`,
+      [tenantA, revokedIdentity.identityId],
+    );
+    await migrationPool!.query(
+      "UPDATE external_identities SET status = 'revoked' WHERE identity_id = $1",
+      [revokedIdentity.identityId],
+    );
+    await expect(
+      readerService.listPolicySummaries(
+        createPolicyActorContext(revokedIdentity, tenantA),
+      ),
+    ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+
+    const inactiveTenant =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    const inactiveTenantId = `tenant-${randomUUID()}`;
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [inactiveTenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [inactiveTenantId, inactiveTenant.identityId],
+    );
+    await migrationPool!.query(
+      "UPDATE tenants SET status = 'inactive' WHERE tenant_id = $1",
+      [inactiveTenantId],
+    );
+    await expect(
+      readerService.listPolicySummaries(
+        createPolicyActorContext(inactiveTenant, inactiveTenantId),
+      ),
+    ).rejects.toMatchObject({ code: "AUTHORIZATION_DENIED" });
+  });
+
+  it("serves protected policy read APIs through Fastify with PostgreSQL authorization", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const roles = [
+      "owner",
+      "admin",
+      "policy_manager",
+      "developer",
+      "auditor",
+      "viewer",
+    ] as const;
+    const principals = await Promise.all(
+      roles.map(() =>
+        identityRepository!.resolveVerifiedExternalIdentity(externalIdentity()),
+      ),
+    );
+    const suspendedPrincipal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    const revokedPrincipal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    const noMembershipPrincipal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ${roles
+         .map(
+           (_, index) =>
+             `($1, $${index + 2}, '${roles[index]}', 'active', 1, now(), now())`,
+         )
+         .join(", ")}`,
+      [tenantId, ...principals.map((principal) => principal.identityId)],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'viewer', 'suspended', 1, now(), now()),
+              ($1, $3, 'viewer', 'revoked', 1, now(), now())`,
+      [tenantId, suspendedPrincipal.identityId, revokedPrincipal.identityId],
+    );
+    let fixtureEventSequence = 0;
+    const fixtureEventPrefix = `event-${randomUUID()}`;
+    const fixedEventTimestamp = new Date("2026-01-01T00:00:00.000Z");
+    const fixtureService = newService(
+      repository!,
+      `policy-${randomUUID()}`,
+      () =>
+        `${fixtureEventPrefix}-${String(++fixtureEventSequence).padStart(6, "0")}`,
+      new TestPolicyAuthorization(allPermissions),
+      () => new Date(fixedEventTimestamp),
+    );
+    const draft = await fixtureService.createPolicy(
+      createPolicyActorContext(principals[0]!, tenantId),
+      policyInput(),
+    );
+    await fixtureService.createVersion(
+      createPolicyActorContext(principals[0]!, tenantId),
+      draft.definition.policyId,
+      1,
+      1,
+    );
+    const firstVersion = await fixtureService.getVersion(
+      createPolicyActorContext(principals[0]!, tenantId),
+      draft.definition.policyId,
+      1,
+    );
+    const secondVersion = await fixtureService.getVersion(
+      createPolicyActorContext(principals[0]!, tenantId),
+      draft.definition.policyId,
+      2,
+    );
+    const fixtureEvents = await fixtureService.listEvents(
+      createPolicyActorContext(principals[0]!, tenantId),
+      draft.definition.policyId,
+    );
+    expect(fixtureEvents).toHaveLength(2);
+    expect(fixtureEvents.map((event) => event.eventId)).toEqual(
+      [...fixtureEvents.map((event) => event.eventId)].sort(),
+    );
+    const otherTenantId = `tenant-${randomUUID()}`;
+    const otherTenantOwner =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [otherTenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [otherTenantId, otherTenantOwner.identityId],
+    );
+    const foreignService = newService(
+      repository!,
+      `policy-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    const foreignPolicy = await foreignService.createPolicy(
+      createPolicyActorContext(otherTenantOwner, otherTenantId),
+      policyInput("Foreign tenant policy"),
+    );
+    const foreignEvent = (
+      await foreignService.listEvents(
+        createPolicyActorContext(otherTenantOwner, otherTenantId),
+        foreignPolicy.definition.policyId,
+      )
+    )[0]!;
+    const sharedPolicyId = `policy-shared-${randomUUID()}`;
+    const sharedEventTimestamp = new Date("2026-02-01T00:00:00.000Z");
+    const foreignSharedPolicy = await newService(
+      repository!,
+      sharedPolicyId,
+      () => `event-z-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+      () => new Date(sharedEventTimestamp),
+    ).createPolicy(
+      createPolicyActorContext(otherTenantOwner, otherTenantId),
+      policyInput("Foreign shared-id policy"),
+    );
+    const foreignSharedEvent = (
+      await newService(
+        repository!,
+        sharedPolicyId,
+        () => "unused-event",
+        new TestPolicyAuthorization(allPermissions),
+        () => new Date(sharedEventTimestamp),
+      ).listEvents(
+        createPolicyActorContext(otherTenantOwner, otherTenantId),
+        foreignSharedPolicy.definition.policyId,
+      )
+    )[0]!;
+    const tenantSharedPolicy = await newService(
+      repository!,
+      sharedPolicyId,
+      () => `event-a-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+      () => new Date(sharedEventTimestamp),
+    ).createPolicy(
+      createPolicyActorContext(principals[0]!, tenantId),
+      policyInput("Tenant-local shared-id policy"),
+    );
+    const tenantSharedEvent = (
+      await newService(
+        repository!,
+        sharedPolicyId,
+        () => "unused-event",
+        new TestPolicyAuthorization(allPermissions),
+        () => new Date(sharedEventTimestamp),
+      ).listEvents(
+        createPolicyActorContext(principals[0]!, tenantId),
+        tenantSharedPolicy.definition.policyId,
+      )
+    )[0]!;
+    const precisionPolicy = await newService(
+      repository!,
+      `policy-precision-${randomUUID()}`,
+      () => `event-precision-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+      () => new Date("2026-03-01T00:00:00.000Z"),
+    ).createPolicy(
+      createPolicyActorContext(principals[0]!, tenantId),
+      policyInput("Microsecond cursor policy"),
+    );
+    const microsecondEvents = [
+      {
+        eventId: `event-precision-${randomUUID()}`,
+        tenantId,
+        policyId: precisionPolicy.definition.policyId,
+        versionNumber: 1,
+        actorId: principals[0]!.identityId,
+        action: "AUTHORIZATION_FAILED" as const,
+        timestamp: "2026-03-01T00:00:00.000001Z",
+        outcome: "DENIED" as const,
+        reasonCode: "AUTHORIZATION_DENIED" as const,
+      },
+      {
+        eventId: `event-precision-${randomUUID()}`,
+        tenantId,
+        policyId: precisionPolicy.definition.policyId,
+        versionNumber: 1,
+        actorId: principals[0]!.identityId,
+        action: "AUTHORIZATION_FAILED" as const,
+        timestamp: "2026-03-01T00:00:00.000002Z",
+        outcome: "DENIED" as const,
+        reasonCode: "AUTHORIZATION_DENIED" as const,
+      },
+    ];
+    await repository!.transact(async (transaction) => {
+      await transaction.appendEvents(microsecondEvents);
+    });
+    const service = newService(
+      repository!,
+      `unused-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+      new MembershipPolicyAuthorization(),
+    );
+    const allPrincipals = [
+      ...principals,
+      suspendedPrincipal,
+      revokedPrincipal,
+      noMembershipPrincipal,
+    ];
+    const principalByToken = new Map(
+      allPrincipals.map((principal) => [
+        `Bearer ${principal.identityId}`,
+        principal,
+      ]),
+    );
+    const app = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader(value) {
+            const verifiedPrincipal = principalByToken.get(value ?? "");
+            if (verifiedPrincipal === undefined) {
+              throw new AuthenticationRejected();
+            }
+            return verifiedPrincipal;
+          },
+        },
+        policyManagementService: service,
+      },
+    );
+    openApiApps.push(app);
+
+    const expectedPolicySummaries = [
+      {
+        tenantId,
+        policyId: draft.definition.policyId,
+        aggregateRevision: 2,
+        latestVersionNumber: 2,
+        activeVersionNumber: null,
+      },
+      {
+        tenantId,
+        policyId: tenantSharedPolicy.definition.policyId,
+        aggregateRevision: 1,
+        latestVersionNumber: 1,
+        activeVersionNumber: null,
+      },
+      {
+        tenantId,
+        policyId: precisionPolicy.definition.policyId,
+        aggregateRevision: 1,
+        latestVersionNumber: 1,
+        activeVersionNumber: null,
+      },
+    ].sort((left, right) => left.policyId.localeCompare(right.policyId));
+
+    for (const principal of principals) {
+      const response = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        tenantId,
+        items: expectedPolicySummaries,
+        nextAfterPolicyId: null,
+      });
+      expect(response.body).not.toContain("definition");
+
+      const detail = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json()).toEqual({
+        tenantId,
+        policyId: draft.definition.policyId,
+        aggregateRevision: 2,
+        latestVersionNumber: 2,
+        activeVersionNumber: null,
+      });
+      expect(detail.body).not.toContain("definition");
+
+      const history = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions?limit=1`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(history.statusCode).toBe(200);
+      expect(history.json()).toEqual({
+        tenantId,
+        policyId: draft.definition.policyId,
+        items: [firstVersion],
+        nextAfterVersionNumber: 1,
+      });
+
+      const versionDetail = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions/1`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(versionDetail.statusCode).toBe(200);
+      expect(versionDetail.json()).toEqual(firstVersion);
+
+      const eventHistory = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/events`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(eventHistory.statusCode).toBe(200);
+      expect(eventHistory.json()).toEqual({
+        tenantId,
+        policyId: draft.definition.policyId,
+        items: fixtureEvents,
+        nextCursor: null,
+      });
+    }
+
+    const firstEventPage = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/events?limit=1`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(firstEventPage.statusCode).toBe(200);
+    expect(firstEventPage.json()).toEqual({
+      tenantId,
+      policyId: draft.definition.policyId,
+      items: [fixtureEvents[0]],
+      nextCursor: {
+        timestamp: fixtureEvents[0]!.timestamp,
+        eventId: fixtureEvents[0]!.eventId,
+      },
+    });
+    const firstCursor = firstEventPage.json().nextCursor as {
+      timestamp: string;
+      eventId: string;
+    };
+    const secondEventPage = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/events?limit=1&afterTimestamp=${encodeURIComponent(firstCursor.timestamp)}&afterEventId=${encodeURIComponent(firstCursor.eventId)}`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(secondEventPage.statusCode).toBe(200);
+    expect(secondEventPage.json()).toEqual({
+      tenantId,
+      policyId: draft.definition.policyId,
+      items: [fixtureEvents[1]],
+      nextCursor: null,
+    });
+    expect([
+      ...firstEventPage.json().items,
+      ...secondEventPage.json().items,
+    ]).toEqual(fixtureEvents);
+
+    const nonexistentCursor = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/events?afterTimestamp=2099-01-01T00%3A00%3A00.000000Z&afterEventId=event-nonexistent`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(nonexistentCursor.statusCode).toBe(200);
+    expect(nonexistentCursor.json()).toEqual({
+      tenantId,
+      policyId: draft.definition.policyId,
+      items: [],
+      nextCursor: null,
+    });
+
+    const secondPage = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions?limit=1&afterVersionNumber=1`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(secondPage.statusCode).toBe(200);
+    expect(secondPage.json()).toEqual({
+      tenantId,
+      policyId: draft.definition.policyId,
+      items: [secondVersion],
+      nextAfterVersionNumber: null,
+    });
+    const secondVersionDetail = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions/2`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(secondVersionDetail.statusCode).toBe(200);
+    expect(secondVersionDetail.json()).toEqual(secondVersion);
+
+    const activeService = newService(
+      repository!,
+      `policy-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+      new TestPolicyAuthorization(allPermissions),
+    );
+    const activeDraft = await activeService.createPolicy(
+      createPolicyActorContext(principals[0]!, tenantId),
+      policyInput("Published detail policy"),
+    );
+    await activeService.publish(
+      createPolicyActorContext(principals[0]!, tenantId),
+      activeDraft.definition.policyId,
+      1,
+      1,
+      1,
+    );
+    const activeDetail = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${activeDraft.definition.policyId}`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(activeDetail.statusCode).toBe(200);
+    expect(activeDetail.json()).toEqual({
+      tenantId,
+      policyId: activeDraft.definition.policyId,
+      aggregateRevision: 2,
+      latestVersionNumber: 1,
+      activeVersionNumber: 1,
+    });
+
+    for (const principal of [
+      suspendedPrincipal,
+      revokedPrincipal,
+      noMembershipPrincipal,
+    ]) {
+      const response = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(response.statusCode).toBe(404);
+      expect(response.body).not.toContain(draft.definition.policyId);
+
+      const detail = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(detail.statusCode).toBe(404);
+      expect(detail.body).not.toContain(draft.definition.policyId);
+
+      const history = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(history.statusCode).toBe(404);
+      expect(history.body).not.toContain(draft.definition.policyId);
+
+      const versionDetail = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions/1`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(versionDetail.statusCode).toBe(404);
+      expect(versionDetail.body).not.toContain(draft.definition.policyId);
+
+      const eventHistory = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/events`,
+        headers: { authorization: `Bearer ${principal.identityId}` },
+      });
+      expect(eventHistory.statusCode).toBe(404);
+      expect(eventHistory.body).not.toContain(fixtureEvents[0]!.eventId);
+    }
+
+    const inaccessible = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${otherTenantId}/policies`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(inaccessible.statusCode).toBe(404);
+    expect(inaccessible.body).not.toContain(draft.definition.policyId);
+    expect(inaccessible.body).not.toContain(foreignPolicy.definition.policyId);
+
+    const foreignPolicyById = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${foreignPolicy.definition.policyId}`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(foreignPolicyById.statusCode).toBe(404);
+    expect(foreignPolicyById.body).not.toContain(
+      foreignPolicy.definition.policyId,
+    );
+    expect(foreignPolicyById.body).not.toContain("Foreign tenant policy");
+
+    const foreignVersionById = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${foreignPolicy.definition.policyId}/versions/1`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(foreignVersionById.statusCode).toBe(404);
+    expect(foreignVersionById.body).not.toContain(
+      foreignPolicy.definition.policyId,
+    );
+    expect(foreignVersionById.body).not.toContain("Foreign tenant policy");
+    expect(foreignVersionById.body).not.toContain("definition");
+
+    const foreignVersionHistory = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${foreignPolicy.definition.policyId}/versions`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(foreignVersionHistory.statusCode).toBe(404);
+    expect(foreignVersionHistory.body).not.toContain(
+      foreignPolicy.definition.policyId,
+    );
+    const foreignEventRequest = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${foreignPolicy.definition.policyId}/events?afterTimestamp=${encodeURIComponent(foreignEvent.timestamp)}&afterEventId=${encodeURIComponent(foreignEvent.eventId)}`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(foreignEventRequest.statusCode).toBe(404);
+    expect(foreignEventRequest.body).not.toContain(foreignEvent.eventId);
+    expect(foreignEventRequest.body).not.toContain(foreignEvent.action);
+    expect(foreignEventRequest.body).not.toContain("Foreign tenant policy");
+
+    expect(foreignSharedEvent.eventId).toMatch(/^event-z-/);
+    expect(tenantSharedEvent.eventId).toMatch(/^event-a-/);
+    const tenantScopedEvents = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${sharedPolicyId}/events`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(tenantScopedEvents.statusCode).toBe(200);
+    expect(tenantScopedEvents.json().items).toEqual([tenantSharedEvent]);
+    expect(tenantScopedEvents.body).not.toContain(foreignSharedEvent.eventId);
+    const cursorBeforeForeignEvent = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${sharedPolicyId}/events?afterTimestamp=${encodeURIComponent(foreignSharedEvent.timestamp)}&afterEventId=event-y`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(cursorBeforeForeignEvent.statusCode).toBe(200);
+    expect(cursorBeforeForeignEvent.json()).toEqual({
+      tenantId,
+      policyId: sharedPolicyId,
+      items: [],
+      nextCursor: null,
+    });
+    expect(cursorBeforeForeignEvent.body).not.toContain(
+      foreignSharedEvent.eventId,
+    );
+    const precisionFirstPage = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${precisionPolicy.definition.policyId}/events?limit=2`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(precisionFirstPage.statusCode).toBe(200);
+    expect(precisionFirstPage.json().items).toHaveLength(2);
+    expect(precisionFirstPage.json().nextCursor).toEqual({
+      timestamp: "2026-03-01T00:00:00.000001Z",
+      eventId: microsecondEvents[0]!.eventId,
+    });
+    const precisionCursor = precisionFirstPage.json().nextCursor as {
+      timestamp: string;
+      eventId: string;
+    };
+    const precisionSecondPage = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${precisionPolicy.definition.policyId}/events?limit=2&afterTimestamp=${encodeURIComponent(precisionCursor.timestamp)}&afterEventId=${encodeURIComponent(precisionCursor.eventId)}`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(precisionSecondPage.statusCode).toBe(200);
+    expect(precisionSecondPage.json().items).toEqual([microsecondEvents[1]]);
+    expect(precisionSecondPage.body).not.toContain(
+      microsecondEvents[0]!.eventId,
+    );
+
+    const nonexistentPolicy = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/policy-does-not-exist`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(nonexistentPolicy.statusCode).toBe(404);
+    expect(nonexistentPolicy.body).not.toContain("policy-does-not-exist");
+
+    const nonexistentHistory = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/policy-does-not-exist/events`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(nonexistentHistory.statusCode).toBe(404);
+    expect(nonexistentHistory.body).not.toContain("policy-does-not-exist");
+
+    const nonexistentVersion = await app.inject({
+      method: "GET",
+      url: `/v1/tenants/${tenantId}/policies/${draft.definition.policyId}/versions/99`,
+      headers: { authorization: `Bearer ${principals[0]!.identityId}` },
+    });
+    expect(nonexistentVersion.statusCode).toBe(404);
+    expect(nonexistentVersion.body).not.toContain("versionNumber");
+  });
+
+  it("does not preserve transaction-local tenant RLS context after completion", async () => {
+    const appRole = await appPool!.query<{
+      is_superuser: boolean;
+      bypasses_rls: boolean;
+      owns_policy_table: boolean;
+    }>(
+      `SELECT r.rolsuper AS is_superuser, r.rolbypassrls AS bypasses_rls,
+              c.relowner = r.oid AS owns_policy_table
+       FROM pg_roles r
+       CROSS JOIN pg_class c
+       WHERE r.rolname = current_user AND c.relname = 'policies'`,
+    );
+    expect(appRole.rows[0]).toEqual({
+      is_superuser: false,
+      bypasses_rls: false,
+      owns_policy_table: false,
+    });
+
+    const client = await appPool!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "SELECT set_config('agenttrust.tenant_id', $1, true)",
+        [`tenant-${randomUUID()}`],
+      );
+      await client.query("COMMIT");
+      await client.query("BEGIN");
+      const context = await client.query<{ tenant_id: string | null }>(
+        "SELECT current_setting('agenttrust.tenant_id', true) AS tenant_id",
+      );
+      expect(context.rows[0]?.tenant_id ?? "").toBe("");
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
   });
 
   it("applies a fresh migration once and verifies repeat-safe tracking", async () => {

@@ -77,3 +77,6 @@ The current provisioner requires an existing internal identity ID. A target
 must authenticate successfully at least once. Email invitations are not
 implemented. No provider, membership provisioning UI, backup/recovery
 workflow, or production tenant administration process is activated.
+
+The Phase 1.6 abuse-control decision and fail-closed acceptance criteria are
+tracked in the [Phase 1 execution plan](../roadmap/phase-1-security-core-plan.md).

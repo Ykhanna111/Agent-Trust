@@ -57,9 +57,10 @@ is configured; CI runs it as a separate required-database job.
 ## PostgreSQL policy and identity integration tests
 
 The local database is disposable. When authentication is configured and
-`DATABASE_URL` is present, the API uses it only for identity and membership
-resolution; policy management is not exposed by the API. Set local-only
-credentials in your shell; do not commit them:
+`DATABASE_URL` is present, the API uses it for identity, tenant/membership,
+and protected policy-read persistence. Policy reads still fail closed unless
+the configured authenticator and database-backed authorization succeed. Set
+local-only credentials in your shell; do not commit them:
 
 ```sh
 export POSTGRES_PASSWORD='choose-a-local-only-password'
