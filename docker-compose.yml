@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: agenttrust
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the disposable local PostgreSQL service}
+    ports:
+      - "${POSTGRES_PORT:-54329}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d agenttrust']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - agenttrust_policy_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  agenttrust_policy_postgres_data:

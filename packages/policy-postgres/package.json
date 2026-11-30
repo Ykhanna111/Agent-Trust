@@ -1,0 +1,29 @@
+{
+  "name": "@agenttrust/policy-postgres",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "migrate": "node dist/migrate.js",
+    "prepare:test-db": "node dist/prepare-test-db.js"
+  },
+  "dependencies": {
+    "@agenttrust/identity": "workspace:*",
+    "@agenttrust/policy-management": "workspace:*",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "jose": "6.2.18",
+    "@types/pg": "8.20.0",
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

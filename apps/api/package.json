@@ -1,0 +1,25 @@
+{
+  "name": "@agenttrust/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agenttrust/contracts": "workspace:*",
+    "@agenttrust/identity": "workspace:*",
+    "@agenttrust/policy-postgres": "workspace:*",
+    "dotenv": "16.6.1",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  }
+}

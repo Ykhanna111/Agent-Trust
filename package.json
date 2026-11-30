@@ -1,0 +1,37 @@
+{
+  "name": "agenttrust",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @agenttrust/contracts build && pnpm --parallel --filter @agenttrust/web --filter @agenttrust/api dev",
+    "build": "pnpm --recursive --if-present build",
+    "lint": "eslint .",
+    "typecheck": "pnpm --filter @agenttrust/contracts build && pnpm --filter @agenttrust/policy-engine build && pnpm --filter @agenttrust/policy-management build && pnpm --filter @agenttrust/identity build && pnpm --recursive --if-present typecheck",
+    "test": "pnpm --filter @agenttrust/contracts build && pnpm --filter @agenttrust/policy-engine build && pnpm --filter @agenttrust/policy-management build && pnpm --filter @agenttrust/identity build && pnpm --filter @agenttrust/policy-postgres build && vitest run",
+    "test:e2e": "playwright test",
+    "test:integration": "pnpm --filter @agenttrust/contracts build && pnpm --filter @agenttrust/policy-engine build && pnpm --filter @agenttrust/policy-management build && pnpm --filter @agenttrust/identity build && pnpm --filter @agenttrust/policy-postgres build && POLICY_POSTGRES_REQUIRED=1 pnpm exec vitest run packages/policy-postgres/integration",
+    "db:up": "docker compose up -d --wait postgres",
+    "db:down": "docker compose stop postgres",
+    "db:migrate": "pnpm --filter @agenttrust/policy-engine build && pnpm --filter @agenttrust/policy-management build && pnpm --filter @agenttrust/identity build && pnpm --filter @agenttrust/policy-postgres build && pnpm --filter @agenttrust/policy-postgres migrate",
+    "db:test:prepare": "pnpm --filter @agenttrust/policy-engine build && pnpm --filter @agenttrust/policy-management build && pnpm --filter @agenttrust/identity build && pnpm --filter @agenttrust/policy-postgres build && pnpm --filter @agenttrust/policy-postgres prepare:test-db",
+    "db:test:clean": "docker compose down --volumes",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.58.2",
+    "@types/node": "24.10.1",
+    "eslint": "10.16.0",
+    "globals": "16.5.0",
+    "prettier": "3.10.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,125 @@
+import type {
+  PolicyActorContext,
+  PolicyLifecycleEvent,
+  PolicyPermission,
+  PolicyVersionRecord,
+} from "./schema.js";
+
+export type PolicyAuthorizationRequest = {
+  permission: PolicyPermission;
+  tenantId: string;
+  policyId?: string;
+};
+
+export type PolicyMembershipAuthorizationRecord = {
+  role: string;
+};
+
+export interface PolicyAuthorizationTransaction {
+  getActiveMembershipForAuthorization(
+    identityId: string,
+    tenantId: string,
+  ): Promise<PolicyMembershipAuthorizationRecord | undefined>;
+}
+
+export interface PolicyAuthorizationPort {
+  authorize(
+    actor: PolicyActorContext,
+    request: PolicyAuthorizationRequest,
+    transaction?: PolicyAuthorizationTransaction,
+  ): Promise<void>;
+}
+
+export interface PolicyIdProvider {
+  nextPolicyId(): string;
+}
+
+export interface PolicyEventIdProvider {
+  nextEventId(): string;
+}
+
+export interface PolicyClock {
+  now(): Date;
+}
+
+export type CreatePolicyRecord = {
+  record: PolicyVersionRecord;
+  events: PolicyLifecycleEvent[];
+};
+
+export type CreateVersionCommand = {
+  record: PolicyVersionRecord;
+  expectedAggregateRevision: number;
+  events: PolicyLifecycleEvent[];
+};
+
+export type UpdateDraftCommand = {
+  record: PolicyVersionRecord;
+  expectedRevision: number;
+  expectedAggregateRevision: number;
+  events: PolicyLifecycleEvent[];
+};
+
+export type ActivateVersionCommand = {
+  tenantId: string;
+  policyId: string;
+  versionNumber: number;
+  expectedDraftRevision: number;
+  expectedAggregateRevision: number;
+  expectedActiveVersion?: number;
+  expectedActiveRevision?: number;
+  activatedRecord: PolicyVersionRecord;
+  supersededRecord?: PolicyVersionRecord;
+  events: PolicyLifecycleEvent[];
+};
+
+export type DisableActiveVersionCommand = {
+  tenantId: string;
+  policyId: string;
+  versionNumber: number;
+  expectedActiveRevision: number;
+  expectedAggregateRevision: number;
+  disabledRecord: PolicyVersionRecord;
+  events: PolicyLifecycleEvent[];
+};
+
+export interface PolicyRepositoryTransaction extends PolicyAuthorizationTransaction {
+  getAggregateRevision(
+    tenantId: string,
+    policyId: string,
+  ): Promise<number | undefined>;
+  getVersion(
+    tenantId: string,
+    policyId: string,
+    versionNumber: number,
+  ): Promise<PolicyVersionRecord | undefined>;
+  listVersions(
+    tenantId: string,
+    policyId: string,
+  ): Promise<PolicyVersionRecord[]>;
+  getActiveVersion(
+    tenantId: string,
+    policyId: string,
+  ): Promise<PolicyVersionRecord | undefined>;
+  createPolicy(command: CreatePolicyRecord): Promise<void>;
+  createDraftVersion(command: CreateVersionCommand): Promise<void>;
+  updateDraft(command: UpdateDraftCommand): Promise<void>;
+  activateVersion(command: ActivateVersionCommand): Promise<void>;
+  disableActiveVersion(command: DisableActiveVersionCommand): Promise<void>;
+  appendEvents(events: PolicyLifecycleEvent[]): Promise<void>;
+  listEvents(
+    tenantId: string,
+    policyId: string,
+  ): Promise<PolicyLifecycleEvent[]>;
+}
+
+/**
+ * Each transaction callback must commit all record and event changes atomically
+ * or commit none. Implementations must serialize/CAS conflicting aggregate
+ * revisions and enforce one active version per tenant/policy.
+ */
+export interface PolicyRepository {
+  transact<T>(
+    work: (transaction: PolicyRepositoryTransaction) => Promise<T>,
+  ): Promise<T>;
+}
