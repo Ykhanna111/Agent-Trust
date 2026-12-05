@@ -191,6 +191,28 @@ describe("API application", () => {
     expect(response.json()).toEqual({ status: "ok" });
   });
 
+  it("configures the API request-body limit at 1 MiB and rejects oversized payloads", async () => {
+    const app = buildApp({ logger: false });
+    apps.push(app);
+
+    expect(app.initialConfig.bodyLimit).toBe(1_048_576);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/tenants",
+      headers: { "content-type": "application/json" },
+      payload: `{"displayName":"${"x".repeat(1_048_576)}"}`,
+    });
+
+    expect(response.statusCode).toBe(413);
+    expect(response.json()).toEqual({
+      error: {
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request payload exceeds the API size limit.",
+      },
+    });
+  });
+
   it("returns a safe not-found error response", async () => {
     const app = buildApp({ logger: false });
     apps.push(app);
@@ -220,7 +242,7 @@ describe("API application", () => {
     });
   });
 
-  it("keeps tenant onboarding unavailable and unauthenticated requests fail closed", async () => {
+  it("keeps tenant creation disabled and fails closed when authentication is unavailable", async () => {
     const app = buildApp({ logger: false });
     apps.push(app);
 
@@ -256,10 +278,11 @@ describe("API application", () => {
       url: "/v1/tenants",
       payload: { displayName: "Example Org" },
     });
-    expect(denied.statusCode).toBe(503);
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error.code).toBe("TENANT_CREATION_DISABLED");
   });
 
-  it("validates tenant creation and rejects caller-supplied authority fields", async () => {
+  it("does not let authenticated requests bypass the disabled tenant-creation boundary", async () => {
     const app = buildApp(
       { logger: false },
       {
@@ -307,8 +330,8 @@ describe("API application", () => {
         ownerRole: "owner",
       },
     });
-    expect(invalid.statusCode).toBe(400);
-    expect(invalid.json().error.code).toBe("INVALID_REQUEST");
+    expect(invalid.statusCode).toBe(403);
+    expect(invalid.json().error.code).toBe("TENANT_CREATION_DISABLED");
   });
 
   it("protects /v1/me and returns only the verified internal identity and memberships", async () => {

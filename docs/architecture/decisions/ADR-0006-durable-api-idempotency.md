@@ -1,7 +1,11 @@
 # ADR-0006: Durable idempotency for generated-ID API creation
 
-- **Status:** Proposed; requires product, security, and database/platform approval
+- **Status:** Accepted — initial policy-create-only architecture; Task 06.3
+  persistence implementation reported complete and pending independent
+  acceptance; end-to-end implementation and operational sign-offs pending
 - **Date:** 2026-11-30
+- **Product-owner approval:** 2026-12-05 (initial operation scope and
+  architecture boundaries below)
 
 ## Context
 
@@ -20,66 +24,103 @@ revision checks apply to mutations of known resources and do not resolve this
 generated-ID creation ambiguity. A tenant admission quota (proposed separately
 in ADR-0005) does not prevent duplicate creation.
 
-## Proposed decision
+## Accepted product-owner decisions and approved initial scope
 
-1. Add durable idempotency for policy create and tenant create only. This ADR
-   does not authorize either endpoint or enable tenant self-service.
-2. Use operation-specific PostgreSQL records in the same database and
-   transaction as each resource, its successful lifecycle event, and—only for
-   a new tenant creation—any separately approved admission consumption.
-3. Scope policy keys by operation, verified internal identity, tenant, and
-   key fingerprint. Scope tenant keys by operation, verified internal
-   identity, and key fingerprint because the target tenant does not yet exist.
-   A key is never authentication or authorization.
-4. Store a domain-separated SHA-256 fingerprint of a client-generated,
-   high-entropy key; do not store or log the raw key. Store a keyed
-   HMAC-SHA-256 digest of the validated and normalized request, with a
-   versioned digest-key identifier. Missing digest-key configuration fails
-   closed. Do not store request bodies or full HTTP responses.
-5. Serialize same-scope requests with unique constraints. A successful
-   resource, lifecycle event, and minimal idempotency outcome commit together
-   or none commit. An uncommitted reservation is not externally visible. A
-   bounded reservation-lock wait may return a generic `409` in-progress
-   response; its duration requires an operational decision.
-6. On same-key/same-request retry, revalidate current authentication and
-   authorization and return `200` with a stable resource reference, not a
-   replayed creation-time snapshot. Require a subsequent ordinary authorized
-   GET for current state. Same key with a different canonical request returns
-   `409 IDEMPOTENCY_KEY_REUSED`, without a resource reference.
-7. Prefer retaining a minimal successful outcome/tombstone for the lifetime
-   of its resource, without automatic cleanup in the first implementation.
-   This preserves deduplication but grows storage and has digest-key retention
-   implications. No retention duration or cleanup policy is approved here.
-8. Add an additive forward migration after the current migration sequence;
+The product owner approved the following decisions on 2026-12-05:
+
+1. The initial operation scope is policy creation only. Tenant-create
+   idempotency is deferred and excluded from this implementation. This ADR
+   does not authorize policy mutation route integration by itself or enable
+   tenant self-service.
+2. Use validated canonical request content and versioned HMAC-SHA-256.
+   Missing current or historical HMAC keys fail closed; no key fallback or
+   unkeyed digest is allowed.
+3. Replay requires fresh authentication and current authorization; an
+   idempotency key is never authentication or authorization.
+4. Same-scope requests are serialized using PostgreSQL uniqueness and
+   transaction boundaries. In-progress handling uses bounded waiting and an
+   explicit in-progress conflict response. The wait must be configurable and
+   bounded; no numerical timeout has been approved. The two-second value
+   mentioned as a candidate in the decision packet is not an approved fixed
+   value and must not be implemented as such.
+5. Implement persistence using operation-specific PostgreSQL records, RLS,
+   and least-privilege access, within the existing policy repository
+   transaction. Never persist raw idempotency keys, request bodies, or
+   cryptographic secrets.
+6. Preserve atomicity: policy resource, initial version, lifecycle event,
+   and successful idempotency outcome commit together or none commit.
+7. Retain the documented proposed defaults for retention, reference-only
+   replay, historical-key retention, schema constraints, and monitoring.
+   Those defaults remain recommendations; their detailed implementation and
+   operational sign-offs remain outstanding.
+8. Use an additive forward migration after the current migration sequence;
    never modify applied migration history. Existing resources have no
    historical idempotency keys and cannot be backfilled.
+
+## Recommended defaults retained for review
+
+These are not separately approved operating policies:
+
+- Retain the minimal successful outcome/tombstone for the lifetime of the
+  resource, with no automatic cleanup in the first implementation.
+- Return reference-only replay after current authorization, and require an
+  ordinary authorized GET for current resource state.
+- Retain historical HMAC keys as long as any retained record requires them.
+- Use operation-specific schema constraints, RLS and least privilege; exact
+  database role grants require database/platform review.
+- Use low-cardinality monitoring without raw keys, fingerprints, digests,
+  request bodies or resource content.
 
 The detailed proposed contracts, transaction behavior, replay authorization,
 logical record fields, operational alternatives, and verification plan are in
 [Durable API idempotency v1](../idempotency-v1.md).
 
+## Task 06.3 persistence implementation evidence
+
+Task 06.3 is reported complete pending independent acceptance. Additive
+migration `0008_policy_create_idempotency.sql` adds the policy-create-only
+record with tenant/verified-identity scope, operation/version, unique key
+fingerprint, canonical request digest and HMAC key identifier,
+reservation/completion state, stable policy-version reference, and minimal
+timestamps. The migration enforces uniqueness, integrity/state constraints,
+forced RLS, and transaction-context scope. The PostgreSQL repository exposes
+reservation lookup, unique reservation, existing-state retrieval, and
+completion operations on its existing transaction.
+
+The migration and repository were tested against isolated PostgreSQL 17;
+`pnpm test:integration` passed 27 tests, including fresh migration,
+upgrade/checksum/repeat behavior, rollback, restricted-role grants, RLS
+isolation, constraints, and persistence/data-minimization checks. The test role
+is disposable test infrastructure, not approval of exact production grants.
+No HTTP create route, replay behavior, or complete concurrent transaction flow
+has been implemented. Tasks 06.4 and 06.5 remain not started; this evidence
+does not constitute independent acceptance or durable protection at an API
+endpoint.
+
 ## Consequences
 
 - Policy authorization and policy lifecycle/event writes remain inside the
-  existing `PolicyRepository.transact` boundary. The repository transaction
-  port requires narrow idempotency reservation/resolution support.
-- Tenant identity verification, the separately approved tenant-creation
-  authorizer/admission guard, tenant, initial owner membership, event, and
-  idempotency outcome must use the same tenant repository transaction.
-- Operation-specific tables preserve the distinct tenant-scoped policy RLS
-  and pre-tenant identity-scoped creation boundaries. Shared pure
-  canonicalization/fingerprint code is acceptable; an independent transaction
-  service, Redis, and external idempotency dependency are not selected.
+  existing `PolicyRepository.transact` boundary. The PostgreSQL transaction
+  now exposes narrow reservation lookup/insert/completion operations. Task
+  06.3 does not integrate an HTTP mutation route or complete the atomic
+  policy-create flow.
+- Tenant-create idempotency is excluded from the approved initial scope.
+- The initial policy-create record is tenant-scoped and uses the existing
+  policy repository transaction. A separate tenant-create record/table is
+  deferred; no tenant-create operation may be integrated under this scope.
 - Failed or denied transactions leave no successful key outcome and may be
-  retried. Admission failure cannot consume budget or reserve a key.
+  retried.
 - Replays reveal only a stable reference and only after current authorization.
   They do not prove identity or preserve access after membership revocation.
-- Retention, digest-key custody/rotation, request-size limits, lock-wait
-  duration, client compatibility, replay response details, cleanup, and
-  monitoring remain explicit approval decisions.
-- Until implementation and verification, the current policy and tenant create
-  routes have no durable idempotency protection. ADR-0005 remains Proposed,
-  and public exposure of self-service tenant creation remains blocked.
+- Exact retention/expiry policy, numerical lock-wait timeout, secret custody
+  and rotation operations, restricted database role grants, backup/recovery,
+  capacity and alert thresholds, and detailed monitoring sign-offs remain
+  unresolved. Security/operations review is required for secret custody,
+  rotation and backup; database/platform review is required for exact role
+  grants.
+- Until implementation and verification, the policy create route has no
+  durable idempotency protection. Tenant-create idempotency is deferred and
+  the tenant creation route remains hard-disabled under ADR-0005.
 
 ## Alternatives considered
 
@@ -106,18 +147,34 @@ logical record fields, operational alternatives, and verification plan are in
   finite policy requires explicit approval and a documented end to the
   guarantee.
 
-## Required decisions before approval
+## Remaining detailed implementation and operational sign-offs
 
-- Product: exact retention/retry guarantee, replay response/reference shape,
-  legacy-client behavior, and whether any finite retention is acceptable.
-- Security: key scope/entropy, request canonicalization, replay authorization,
-  HMAC key custody/rotation, and acceptable lifetime storage.
-- API/product: maximum request-body size, strict duplicate-header/JSON
-  behavior, and compatibility requirements.
-- Database/platform: migration and RLS/grants, lock-wait duration,
-  capacity/monitoring, backup, cleanup, and key-rotation procedures.
-- Tenant provisioning: separate eligibility and durable admission policy
-  approval under ADR-0005; idempotency does not satisfy those controls.
+See the [Phase 1 blocker decision packet](../../roadmap/phase-1-blocker-decision-packet.md)
+for the approved decisions, unresolved details, alternatives, failure
+behavior, tests, and acceptance criteria. Product approval of the architecture
+does not replace these specialist reviews or implementation evidence.
+
+- Product/API: client compatibility with the approved policy-create-only
+  scope and proposed reference-only replay; confirm retry expectations and
+  whether finite retention is ever acceptable. Current proposed retention
+  remains lifetime-of-resource with no initial cleanup.
+- Security/operations: secret custody source, key generation, rotation,
+  recovery, historical-key retention implementation, telemetry redaction and
+  acceptable retained metadata.
+- Database/platform: exact restricted app-role grants and role attributes,
+  table constraints, RLS policies, migration review, lock-timeout
+  configuration mechanism, monitoring/capacity thresholds, backups and
+  recovery procedures.
+- Load testing: select the configurable bounded lock-wait value from
+  measured behavior. Two seconds is only a candidate, not an approved value.
+- Tenant provisioning: tenant-create idempotency is explicitly deferred from
+  this initial scope. Any future inclusion requires a separate product-owner
+  decision and ADR update after ADR-0005 admission controls are approved.
+- Implementation/audit: Task 06.3 persistence implementation and real
+  PostgreSQL tests are reported complete; independent acceptance is pending.
+  Task 06.4 transaction/replay/concurrency integration and Task 06.5
+  comprehensive testing/acceptance remain outstanding. The independent
+  Task 06.2 final acceptance remains a separate required gate.
 
 ## References
 

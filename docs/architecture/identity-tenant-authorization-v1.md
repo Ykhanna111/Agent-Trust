@@ -182,8 +182,10 @@ service's transaction-bound authorization.
 ## Tenant onboarding extension
 
 Phase 1.5 uses the same verified internal principal and database-backed role
-model for tenant and membership operations. `POST /v1/tenants` is an explicit
-authenticated action: authentication and `/v1/me` never create a tenant.
+model for tenant and membership operations. `POST /v1/tenants` currently
+authenticates and then returns `403 TENANT_CREATION_DISABLED`; authentication
+and `/v1/me` do not create a tenant. The underlying repository transaction is
+not exposed through the disabled route pending approved admission controls.
 The creator identity is locked and inserted as the initial owner in the same
 transaction as the tenant and creation event.
 

@@ -63,6 +63,9 @@ const app = buildApp(
   {},
   {
     ...(identityAuthenticator === undefined ? {} : { identityAuthenticator }),
+    ...(config.hmacKeyRing === undefined
+      ? {}
+      : { hmacKeyRing: config.hmacKeyRing }),
     ...(policyManagementService === undefined
       ? {}
       : { policyManagementService }),

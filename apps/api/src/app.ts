@@ -28,6 +28,8 @@ import {
 import { PolicyPostgresUnavailable } from "@agenttrust/policy-postgres";
 import { RequestValidationError } from "./errors.js";
 import { validateRequest } from "./validation.js";
+import { API_REQUEST_BODY_LIMIT_BYTES } from "./request-json.js";
+import type { HmacKeyRing } from "./hmac-key-ring.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -37,6 +39,7 @@ declare module "fastify" {
 
 export type AppDependencies = {
   identityAuthenticator?: IdentityAuthenticator;
+  hmacKeyRing?: HmacKeyRing;
   policyManagementService?: Pick<
     PolicyManagementService,
     | "getPolicySummary"
@@ -133,6 +136,7 @@ export function buildApp(
       redact: ["req.headers.authorization", "req.headers.cookie"],
     },
     ...options,
+    bodyLimit: API_REQUEST_BODY_LIMIT_BYTES,
   });
   app.decorateRequest("principal", null);
 
@@ -208,17 +212,6 @@ export function buildApp(
     });
   });
 
-  const CreateTenantSchema = z
-    .object({
-      displayName: z
-        .string()
-        .trim()
-        .min(2)
-        .max(100)
-        .regex(/^[^\s].*[^\s]$|^[^\s]$/u),
-      description: z.string().trim().max(500).optional(),
-    })
-    .strict();
   const TenantIdParamsSchema = z
     .object({ tenantId: z.string().min(1).max(128) })
     .strict();
@@ -996,36 +989,13 @@ export function buildApp(
   );
 
   app.post("/v1/tenants", async (request, reply) => {
-    const principal = await authenticate(request, reply);
-    if (
-      principal === undefined ||
-      dependencies.tenantRepository === undefined
-    ) {
-      if (principal !== undefined) {
-        await reply.code(503).send({
-          error: {
-            code: "TENANT_SERVICE_UNAVAILABLE",
-            message: "Tenant service is unavailable.",
-          },
-        });
-      }
-      return;
-    }
-    const input = validateRequest(CreateTenantSchema, request.body);
-    try {
-      const tenant = await dependencies.tenantRepository.createTenant(
-        principal,
-        {
-          displayName: input.displayName,
-          ...(input.description === undefined
-            ? {}
-            : { description: input.description }),
-        },
-      );
-      return reply.code(201).send(tenant);
-    } catch (error) {
-      return tenantRepositoryError(error, reply);
-    }
+    if ((await authenticate(request, reply)) === undefined) return;
+    return reply.code(403).send({
+      error: {
+        code: "TENANT_CREATION_DISABLED",
+        message: "Tenant creation is disabled.",
+      },
+    });
   });
 
   app.get("/v1/tenants/:tenantId", async (request, reply) => {
@@ -1139,6 +1109,17 @@ export function buildApp(
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (
+      error instanceof Error &&
+      (error as Error & { code?: string }).code === "FST_ERR_CTP_BODY_TOO_LARGE"
+    ) {
+      return reply.code(413).send({
+        error: {
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request payload exceeds the API size limit.",
+        },
+      });
+    }
     if (error instanceof RequestValidationError) {
       return reply.code(400).send({
         error: {

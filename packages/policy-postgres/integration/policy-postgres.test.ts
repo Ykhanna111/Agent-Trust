@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   PolicyAuthorizationDenied,
+  PolicyRepositoryConflict,
   PolicyManagementService,
   type PolicyActorContext,
   type PolicyAuthorizationPort,
@@ -21,11 +23,14 @@ import {
   createJwtAccessTokenVerifier,
 } from "@agenttrust/identity";
 import { buildApp } from "../../../apps/api/src/app.js";
+import { createHmacKeyRing } from "../../../apps/api/src/hmac-key-ring.js";
+import { fingerprintIdempotencyKey } from "../../../apps/api/src/idempotency.js";
 import { Pool } from "pg";
 import {
   createPolicyPostgresRepository,
   createPolicyPostgresIdentityRepository,
   migratePolicyDatabase,
+  PolicyPostgresUnavailable,
   createTenantPostgresRepository,
 } from "../src/index.js";
 
@@ -148,6 +153,20 @@ async function createDraft(
 }
 
 const integrationSuite = databaseConfigured ? describe : describe.skip;
+
+const migrationNames = [
+  "0001_policy_store.sql",
+  "0002_identity_tenant_membership.sql",
+  "0003_membership_lock_capabilities.sql",
+  "0004_tenant_membership_onboarding.sql",
+  "0005_tenant_insert_compatibility.sql",
+  "0006_tenant_membership_rls_context.sql",
+  "0007_tenant_membership_roster_rls.sql",
+];
+
+function migrationChecksum(sql: string): string {
+  return createHash("sha256").update(sql).digest("hex");
+}
 
 integrationSuite("PostgreSQL policy repository", () => {
   beforeAll(async () => {
@@ -1097,18 +1116,67 @@ integrationSuite("PostgreSQL policy repository", () => {
     const appRole = await appPool!.query<{
       is_superuser: boolean;
       bypasses_rls: boolean;
-      owns_policy_table: boolean;
-    }>(
-      `SELECT r.rolsuper AS is_superuser, r.rolbypassrls AS bypasses_rls,
-              c.relowner = r.oid AS owns_policy_table
-       FROM pg_roles r
-       CROSS JOIN pg_class c
-       WHERE r.rolname = current_user AND c.relname = 'policies'`,
-    );
-    expect(appRole.rows[0]).toEqual({
-      is_superuser: false,
-      bypasses_rls: false,
-      owns_policy_table: false,
+      table_name: string;
+      owns_table: boolean;
+      row_security_enabled: boolean;
+      row_security_forced: boolean;
+    }>(`
+      SELECT r.rolsuper AS is_superuser, r.rolbypassrls AS bypasses_rls,
+             c.relname AS table_name, c.relowner = r.oid AS owns_table,
+             c.relrowsecurity AS row_security_enabled,
+             c.relforcerowsecurity AS row_security_forced
+      FROM pg_roles r
+      CROSS JOIN pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE r.rolname = current_user AND n.nspname = current_schema()
+        AND c.relname IN ('policies', 'policy_create_idempotency')
+      ORDER BY c.relname
+    `);
+    expect(appRole.rows).toEqual([
+      {
+        is_superuser: false,
+        bypasses_rls: false,
+        table_name: "policies",
+        owns_table: false,
+        row_security_enabled: true,
+        row_security_forced: true,
+      },
+      {
+        is_superuser: false,
+        bypasses_rls: false,
+        table_name: "policy_create_idempotency",
+        owns_table: false,
+        row_security_enabled: true,
+        row_security_forced: true,
+      },
+    ]);
+
+    const appGrants = await appPool!.query<{
+      can_select: boolean;
+      can_insert_scope: boolean;
+      can_insert_state: boolean;
+      can_update_state: boolean;
+      can_update_fingerprint: boolean;
+      can_delete: boolean;
+      can_truncate: boolean;
+    }>(`
+      SELECT
+        has_table_privilege(current_user, 'policy_create_idempotency', 'SELECT') AS can_select,
+        has_column_privilege(current_user, 'policy_create_idempotency', 'key_fingerprint', 'INSERT') AS can_insert_scope,
+        has_column_privilege(current_user, 'policy_create_idempotency', 'state', 'INSERT') AS can_insert_state,
+        has_column_privilege(current_user, 'policy_create_idempotency', 'state', 'UPDATE') AS can_update_state,
+        has_column_privilege(current_user, 'policy_create_idempotency', 'key_fingerprint', 'UPDATE') AS can_update_fingerprint,
+        has_table_privilege(current_user, 'policy_create_idempotency', 'DELETE') AS can_delete,
+        has_table_privilege(current_user, 'policy_create_idempotency', 'TRUNCATE') AS can_truncate
+    `);
+    expect(appGrants.rows[0]).toEqual({
+      can_select: true,
+      can_insert_scope: true,
+      can_insert_state: true,
+      can_update_state: true,
+      can_update_fingerprint: false,
+      can_delete: false,
+      can_truncate: false,
     });
 
     const client = await appPool!.connect();
@@ -1130,7 +1198,7 @@ integrationSuite("PostgreSQL policy repository", () => {
     }
   });
 
-  it("applies a fresh migration once and verifies repeat-safe tracking", async () => {
+  it("applies all migrations once and verifies checksums and repeat safety", async () => {
     const first = await migrationPool!.query<{
       migration_name: string;
       checksum: string;
@@ -1138,25 +1206,603 @@ integrationSuite("PostgreSQL policy repository", () => {
       `SELECT migration_name, checksum FROM agenttrust_schema_migrations
        ORDER BY migration_name`,
     );
-    expect(first.rows).toHaveLength(7);
+    expect(first.rows).toHaveLength(8);
     expect(first.rows.map((row) => row.migration_name)).toEqual([
-      "0001_policy_store.sql",
-      "0002_identity_tenant_membership.sql",
-      "0003_membership_lock_capabilities.sql",
-      "0004_tenant_membership_onboarding.sql",
-      "0005_tenant_insert_compatibility.sql",
-      "0006_tenant_membership_rls_context.sql",
-      "0007_tenant_membership_roster_rls.sql",
+      ...migrationNames,
+      "0008_policy_create_idempotency.sql",
     ]);
     expect(first.rows.every((row) => /^[a-f0-9]{64}$/.test(row.checksum))).toBe(
       true,
     );
+    const migrationSql = await readFile(
+      new URL(
+        "../migrations/0008_policy_create_idempotency.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(first.rows.at(-1)?.checksum).toBe(migrationChecksum(migrationSql));
 
     await migratePolicyDatabase(migrationPool!);
     const second = await migrationPool!.query(
       "SELECT migration_name FROM agenttrust_schema_migrations",
     );
-    expect(second.rows).toHaveLength(7);
+    expect(second.rows).toHaveLength(8);
+  });
+
+  it("migrates a fresh isolated PostgreSQL schema", async () => {
+    const schema = `task063_fresh_${randomUUID().replaceAll("-", "")}`;
+    await migrationPool!.query(`CREATE SCHEMA ${schema}`);
+    const isolatedPool = new Pool({
+      connectionString: migrationUrl,
+      max: 1,
+      connectionTimeoutMillis: 5_000,
+      options: `-c search_path=${schema}`,
+      application_name: "agenttrust-task-063-fresh-migration-test",
+    });
+    try {
+      await migratePolicyDatabase(isolatedPool);
+      const applied = await isolatedPool.query<{
+        migration_name: string;
+        checksum: string;
+      }>(
+        `SELECT migration_name, checksum FROM agenttrust_schema_migrations
+         ORDER BY migration_name`,
+      );
+      expect(applied.rows).toHaveLength(8);
+      expect(applied.rows.map((row) => row.migration_name)).toEqual([
+        ...migrationNames,
+        "0008_policy_create_idempotency.sql",
+      ]);
+      expect(
+        await isolatedPool.query(
+          "SELECT to_regclass('policy_create_idempotency') AS table_name",
+        ),
+      ).toMatchObject({ rows: [{ table_name: "policy_create_idempotency" }] });
+      await migratePolicyDatabase(isolatedPool);
+      const repeated = await isolatedPool.query(
+        "SELECT migration_name FROM agenttrust_schema_migrations",
+      );
+      expect(repeated.rows).toHaveLength(8);
+    } finally {
+      await isolatedPool.end();
+      await migrationPool!.query(`DROP SCHEMA ${schema} CASCADE`);
+    }
+  });
+
+  it("upgrades schema 0007 transactionally and retries after a migration failure", async () => {
+    const schema = `task063_${randomUUID().replaceAll("-", "")}`;
+    await migrationPool!.query(`CREATE SCHEMA ${schema}`);
+    const isolatedPool = new Pool({
+      connectionString: migrationUrl,
+      max: 1,
+      connectionTimeoutMillis: 5_000,
+      options: `-c search_path=${schema}`,
+      application_name: "agenttrust-task-063-migration-test",
+    });
+    try {
+      await isolatedPool.query(`
+        CREATE TABLE agenttrust_schema_migrations (
+          migration_name text PRIMARY KEY,
+          checksum text NOT NULL,
+          applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )
+      `);
+      for (const migrationName of migrationNames) {
+        const sql = await readFile(
+          new URL(`../migrations/${migrationName}`, import.meta.url),
+          "utf8",
+        );
+        await isolatedPool.query(sql);
+        await isolatedPool.query(
+          `INSERT INTO agenttrust_schema_migrations (migration_name, checksum)
+           VALUES ($1, $2)`,
+          [migrationName, migrationChecksum(sql)],
+        );
+      }
+
+      await isolatedPool.query("CREATE TABLE migration_collision (id integer)");
+      await isolatedPool.query(
+        "CREATE INDEX policy_create_idempotency_identity_fk ON migration_collision (id)",
+      );
+      await expect(migratePolicyDatabase(isolatedPool)).rejects.toThrow();
+      const rolledBack = await isolatedPool.query<{
+        migration_count: string;
+        idempotency_table: string | null;
+      }>(`
+        SELECT
+          (SELECT count(*)::text FROM agenttrust_schema_migrations) AS migration_count,
+          to_regclass('policy_create_idempotency') AS idempotency_table
+      `);
+      expect(rolledBack.rows[0]).toEqual({
+        migration_count: "7",
+        idempotency_table: null,
+      });
+
+      await isolatedPool.query("DROP TABLE migration_collision");
+      await migratePolicyDatabase(isolatedPool);
+      const upgraded = await isolatedPool.query<{
+        migration_name: string;
+        checksum: string;
+      }>(
+        `SELECT migration_name, checksum FROM agenttrust_schema_migrations
+         ORDER BY migration_name`,
+      );
+      expect(upgraded.rows).toHaveLength(8);
+      expect(upgraded.rows.at(-1)?.migration_name).toBe(
+        "0008_policy_create_idempotency.sql",
+      );
+    } finally {
+      await isolatedPool.end();
+      await migrationPool!.query(`DROP SCHEMA ${schema} CASCADE`);
+    }
+  });
+
+  it("persists policy-create reservation metadata atomically in the repository transaction", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const draft = await newService(
+      repository!,
+      `policy-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+    ).createPolicy(actor(tenantId), policyInput());
+
+    const rawKey = `client-key-${randomUUID()}`;
+    const keyFingerprint = fingerprintIdempotencyKey(rawKey);
+    const requestBody = JSON.stringify(policyInput("idempotency probe"));
+    const secret = Buffer.alloc(32, 43);
+    const hmacKeyRing = createHmacKeyRing({
+      currentKeyId: "task063-current",
+      keys: [
+        { id: "task063-current", secret: secret.toString("base64url") },
+        {
+          id: "task063-historical",
+          secret: Buffer.alloc(32, 44).toString("base64url"),
+        },
+      ],
+    });
+    const digest = hmacKeyRing.generateDigest(requestBody, "policy.create.v1");
+
+    await repository!.transact(async (transaction) => {
+      const membership = await transaction.getActiveMembershipForAuthorization(
+        principal.identityId,
+        tenantId,
+      );
+      expect(membership?.role).toBe("owner");
+      expect(
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        }),
+      ).toEqual({ status: "RESERVED" });
+      expect(
+        await transaction.getPolicyCreateIdempotencyReservation(keyFingerprint),
+      ).toMatchObject({
+        state: "PENDING",
+        requestDigest: digest.digest,
+        hmacKeyId: digest.keyId,
+      });
+      await transaction.completePolicyCreateIdempotencyReservation({
+        keyFingerprint,
+        policyId: draft.definition.policyId,
+        policyVersion: 1,
+      });
+      expect(
+        await transaction.getPolicyCreateIdempotencyReservation(keyFingerprint),
+      ).toMatchObject({
+        state: "COMPLETED",
+        policyReference: { policyId: draft.definition.policyId, version: 1 },
+      });
+    });
+
+    await repository!.transact(async (transaction) => {
+      await transaction.getActiveMembershipForAuthorization(
+        principal.identityId,
+        tenantId,
+      );
+      expect(
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        }),
+      ).toEqual({ status: "EXISTS" });
+      expect(
+        await transaction.getPolicyCreateIdempotencyReservation(keyFingerprint),
+      ).toMatchObject({
+        state: "COMPLETED",
+        policyReference: { policyId: draft.definition.policyId, version: 1 },
+      });
+    });
+
+    const stored = await migrationPool!.query<{
+      key_fingerprint: string;
+      request_digest: string;
+      hmac_key_id: string;
+    }>(
+      `SELECT key_fingerprint, request_digest, hmac_key_id
+       FROM policy_create_idempotency
+       WHERE tenant_id = $1 AND identity_id = $2 AND key_fingerprint = $3`,
+      [tenantId, principal.identityId, keyFingerprint],
+    );
+    expect(stored.rows).toHaveLength(1);
+    const storedText = JSON.stringify(stored.rows[0]);
+    expect(storedText).not.toContain(rawKey);
+    expect(storedText).not.toContain(requestBody);
+    expect(storedText).not.toContain(secret.toString("base64url"));
+    const sensitiveColumns = await migrationPool!.query<{
+      column_name: string;
+    }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'policy_create_idempotency'
+         AND column_name IN (
+           'raw_key', 'idempotency_key', 'request_body', 'secret',
+           'hmac_secret', 'response_body'
+         )`,
+    );
+    expect(sensitiveColumns.rows).toEqual([]);
+
+    for (const [operation, state] of [
+      ["tenant.create", "PENDING"],
+      ["policy.create", "INVALID"],
+    ]) {
+      await expect(
+        migrationPool!.query(
+          `INSERT INTO policy_create_idempotency
+            (tenant_id, identity_id, operation, operation_version,
+             key_fingerprint, request_digest, hmac_key_id, state)
+           VALUES ($1, $2, $3, 1, $4, $5, $6, $7)`,
+          [
+            tenantId,
+            principal.identityId,
+            operation,
+            fingerprintIdempotencyKey(`invalid-${randomUUID()}`),
+            digest.digest,
+            digest.keyId,
+            state,
+          ],
+        ),
+      ).rejects.toMatchObject({ code: "23514" });
+    }
+
+    const rolledBackFingerprint = fingerprintIdempotencyKey(
+      `rollback-${randomUUID()}`,
+    );
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint: rolledBackFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        });
+        throw new PolicyAuthorizationDenied();
+      }),
+    ).rejects.toBeInstanceOf(PolicyAuthorizationDenied);
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        return transaction.getPolicyCreateIdempotencyReservation(
+          rolledBackFingerprint,
+        );
+      }),
+    ).resolves.toBeUndefined();
+
+    const incompleteFingerprint = fingerprintIdempotencyKey(
+      `incomplete-${randomUUID()}`,
+    );
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint: incompleteFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        });
+      }),
+    ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        return transaction.getPolicyCreateIdempotencyReservation(
+          incompleteFingerprint,
+        );
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("maps unrelated database failures to unavailable, not repository conflicts", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+
+    const duplicatePolicyId = `policy-${randomUUID()}`;
+    await newService(repository!, duplicatePolicyId).createPolicy(
+      actor(tenantId),
+      policyInput(),
+    );
+    await expect(
+      newService(repository!, duplicatePolicyId).createPolicy(
+        actor(tenantId),
+        policyInput(),
+      ),
+    ).rejects.toBeInstanceOf(PolicyRepositoryConflict);
+
+    const unrelatedIndexName = `audit_unrelated_unique_${randomUUID().replaceAll("-", "")}`;
+    const uniqueActorId = `audit-actor-${randomUUID()}`;
+    await migrationPool!.query(
+      `CREATE UNIQUE INDEX "${unrelatedIndexName}"
+       ON policies (created_by)
+       WHERE created_by = '${uniqueActorId}'`,
+    );
+    try {
+      const uniqueActor = { actorId: uniqueActorId, tenantId };
+      await newService(repository!).createPolicy(uniqueActor, policyInput());
+      await expect(
+        newService(repository!).createPolicy(uniqueActor, policyInput()),
+      ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+    } finally {
+      await migrationPool!.query(
+        `DROP INDEX IF EXISTS "${unrelatedIndexName}"`,
+      );
+    }
+
+    const ring = createHmacKeyRing({
+      currentKeyId: "error-classification",
+      keys: [
+        {
+          id: "error-classification",
+          secret: Buffer.alloc(32, 46).toString("base64url"),
+        },
+      ],
+    });
+    const digest = ring.generateDigest(
+      JSON.stringify(policyInput()),
+      "policy.create.v1",
+    );
+    const foreignKeyFingerprint = fingerprintIdempotencyKey(
+      `foreign-key-${randomUUID()}`,
+    );
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint: foreignKeyFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        });
+        await transaction.completePolicyCreateIdempotencyReservation({
+          keyFingerprint: foreignKeyFingerprint,
+          policyId: `policy-missing-${randomUUID()}`,
+          policyVersion: 1,
+        });
+      }),
+    ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+
+    const incompleteFingerprint = fingerprintIdempotencyKey(
+      `check-constraint-${randomUUID()}`,
+    );
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        await transaction.attemptPolicyCreateIdempotencyReservation({
+          keyFingerprint: incompleteFingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        });
+      }),
+    ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+
+    for (const postgresShapedError of [
+      Object.assign(new Error("synthetic PostgreSQL failure"), {
+        code: "23505",
+        constraint: "unrelated_unique_constraint",
+      }),
+      ...["23503", "23514", "23502", "23P01", "40001", "40P01"].map((code) =>
+        Object.assign(new Error("synthetic PostgreSQL failure"), { code }),
+      ),
+    ]) {
+      await expect(
+        repository!.transact(async () => {
+          throw postgresShapedError;
+        }),
+      ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+    }
+
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        return transaction.getPolicyCreateIdempotencyReservation(
+          foreignKeyFingerprint,
+        );
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      repository!.transact(async (transaction) => {
+        await transaction.getActiveMembershipForAuthorization(
+          principal.identityId,
+          tenantId,
+        );
+        return transaction.getPolicyCreateIdempotencyReservation(
+          incompleteFingerprint,
+        );
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("enforces idempotency RLS for tenant and identity contexts", async () => {
+    const tenantA = `tenant-${randomUUID()}`;
+    const tenantB = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenants (tenant_id, status)
+       VALUES ($1, 'active'), ($2, 'active')`,
+      [tenantA, tenantB],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $3, 'owner', 'active', 1, now(), now()),
+              ($2, $3, 'owner', 'active', 1, now(), now())`,
+      [tenantA, tenantB, principal.identityId],
+    );
+    const fingerprint = fingerprintIdempotencyKey(`rls-key-${randomUUID()}`);
+    const ring = createHmacKeyRing({
+      currentKeyId: "task063-rls",
+      keys: [
+        {
+          id: "task063-rls",
+          secret: Buffer.alloc(32, 45).toString("base64url"),
+        },
+      ],
+    });
+    const digest = ring.generateDigest('{"name":"rls"}', "policy.create.v1");
+    const draft = await newService(
+      repository!,
+      `policy-${randomUUID()}`,
+      () => `event-${randomUUID()}`,
+    ).createPolicy(actor(tenantA), policyInput("RLS policy"));
+    await repository!.transact(async (transaction) => {
+      await transaction.getActiveMembershipForAuthorization(
+        principal.identityId,
+        tenantA,
+      );
+      await transaction.attemptPolicyCreateIdempotencyReservation({
+        keyFingerprint: fingerprint,
+        requestDigest: digest.digest,
+        hmacKeyId: digest.keyId,
+      });
+      await transaction.completePolicyCreateIdempotencyReservation({
+        keyFingerprint: fingerprint,
+        policyId: draft.definition.policyId,
+        policyVersion: 1,
+      });
+    });
+
+    const client = await appPool!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "SELECT set_config('agenttrust.tenant_id', $1, true)",
+        [tenantA],
+      );
+      await client.query(
+        "SELECT set_config('agenttrust.identity_id', $1, true)",
+        [principal.identityId],
+      );
+      const own = await client.query(
+        `SELECT key_fingerprint FROM policy_create_idempotency
+         WHERE tenant_id = $1 AND key_fingerprint = $2`,
+        [tenantA, fingerprint],
+      );
+      const crossTenant = await client.query(
+        `SELECT key_fingerprint FROM policy_create_idempotency
+         WHERE tenant_id = $1 AND key_fingerprint = $2`,
+        [tenantB, fingerprint],
+      );
+      expect(own.rows).toHaveLength(1);
+      expect(crossTenant.rows).toHaveLength(0);
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
+
+    for (const context of [
+      { tenant: undefined, identity: principal.identityId },
+      { tenant: tenantA, identity: undefined },
+    ]) {
+      const missingContextClient = await appPool!.connect();
+      try {
+        await missingContextClient.query("BEGIN");
+        if (context.tenant !== undefined) {
+          await missingContextClient.query(
+            "SELECT set_config('agenttrust.tenant_id', $1, true)",
+            [context.tenant],
+          );
+        }
+        if (context.identity !== undefined) {
+          await missingContextClient.query(
+            "SELECT set_config('agenttrust.identity_id', $1, true)",
+            [context.identity],
+          );
+        }
+        const hidden = await missingContextClient.query(
+          `SELECT key_fingerprint FROM policy_create_idempotency
+           WHERE tenant_id = $1 AND key_fingerprint = $2`,
+          [tenantA, fingerprint],
+        );
+        expect(hidden.rows).toHaveLength(0);
+        await expect(
+          missingContextClient.query(
+            `INSERT INTO policy_create_idempotency
+              (tenant_id, identity_id, operation, operation_version,
+               key_fingerprint, request_digest, hmac_key_id, state)
+             VALUES ($1, $2, 'policy.create', 1, $3, $4, $5, 'PENDING')`,
+            [
+              tenantA,
+              principal.identityId,
+              fingerprintIdempotencyKey(`missing-context-${randomUUID()}`),
+              digest.digest,
+              digest.keyId,
+            ],
+          ),
+        ).rejects.toMatchObject({ code: "42501" });
+        await missingContextClient.query("ROLLBACK");
+      } finally {
+        missingContextClient.release();
+      }
+    }
   });
 
   it("creates identities only after verification and never grants implicit membership", async () => {

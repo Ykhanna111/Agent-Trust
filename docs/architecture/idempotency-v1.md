@@ -1,29 +1,65 @@
-# Durable API idempotency v1 — proposed design
+# Durable API idempotency v1 — approved architecture and implementation status
 
-- **Status:** Proposed architecture; not approved or implemented.
+- **Status:** Policy-create-only architecture approved on 2026-12-05.
+  Task 06.3 persistence implementation is reported complete and awaits
+  independent acceptance. End-to-end reservation, replay, and HTTP mutation
+  integration remain unimplemented.
 - **Date:** 2026-11-30
 - **Roadmap:** Phase 1.6 — Protected Policy API & Tenant Provisioning Guardrails.
 
-This design proposes durable duplicate-creation protection for policy and
-tenant creation. It does not claim that either endpoint currently supports an
-idempotency key. Phase 1.6 is IN PROGRESS with Tasks 01–05 (protected policy
-read APIs) accepted; Task 06, durable idempotency, remains unimplemented.
-Phase 1.7 remains NOT STARTED. See the
+The approved initial scope is durable duplicate-creation protection for policy
+creation only. Tenant-create idempotency is deferred and excluded; it requires
+a separate product-owner decision and ADR update. No policy-create HTTP
+mutation route currently supports an idempotency key. Phase 1.6 remains IN
+PROGRESS with Tasks 01–05 accepted, Task 06.3 implementation reported complete
+pending independent acceptance, and Tasks 06.4–06.5 not started. Phase 1.7
+remains IN PROGRESS; acceptance is blocked. See the
 [policy API specification](policy-api-v1.md), [ADR-0005](decisions/ADR-0005-tenant-creation-admission-guard.md),
 and [ADR-0006](decisions/ADR-0006-durable-api-idempotency.md).
 
 ## 1. Current implementation and guarantees
 
+Task 06.2 currently provides pure, independently tested helpers for:
+
+- strict `Idempotency-Key` validation that fingerprints the raw header value
+  internally and returns only a domain-separated SHA-256 fingerprint;
+- duplicate-aware JSON syntax preflight that rejects every repeated decoded
+  property name, including duplicates with identical values, followed by
+  lossless numeric parsing and existing `PolicyActionInputSchema` validation;
+- RFC 8785 canonicalization that accepts unknown runtime input, validates it
+  with `PolicyActionInputSchema`, verifies the validated output is plain
+  JSON-compatible data, and canonicalizes only that output;
+- injectable, versioned HMAC-SHA-256 request digests and key-ring parsing;
+- an explicit 1 MiB (1,048,576-byte) Fastify request-body limit.
+
+These helpers do not create policy or tenant resources, protect HTTP mutations,
+or replay results. Migration `0008_policy_create_idempotency.sql` and
+transaction-scoped policy-create persistence have been implemented and
+real-PostgreSQL tested; independent acceptance is pending. No mutation route,
+end-to-end reservation/replay integration, or external cache has been
+implemented. Tenant-create idempotency remains excluded from the approved
+scope.
+
+The public key helper accepts an untrusted header value and returns only its
+fingerprint. It does not expose, persist, or log the raw key. The duplicate
+preflight decodes each JSON property-name token with JSON string semantics and
+tracks decoded names independently for each object before lossless numeric
+parsing. Duplicate names are rejected regardless of whether their values are
+equal. The canonicalization boundary rejects unsupported runtime objects such
+as `Date` and class instances rather than allowing `toJSON` to transform them.
+
 - `PolicyManagementService.createPolicy` generates a policy ID and writes the
   aggregate, first version, and successful lifecycle event through one
-  `PolicyRepository.transact` callback. The PostgreSQL adapter uses an explicit
-  `BEGIN`/`COMMIT` transaction. No key, deduplication record, or replay
-  contract exists.
+  `PolicyRepository.transact` callback. Migration `0008` adds policy-create
+  reservation records, and the PostgreSQL transaction exposes narrow
+  reservation lookup/insert/completion operations. The later route/service
+  integration must use this same transaction to atomically write the resource,
+  initial version, lifecycle event, and completed outcome.
 - `TenantPostgresRepository.createTenant` writes the tenant, initial owner
   membership, and tenant-created event in one transaction. It generates a
   tenant ID itself. No key, deduplication record, or replay contract exists.
-- Existing PostgreSQL migrations are numbered through `0007`. Applied
-  migration files are checksum-verified and must not be edited.
+- Migration `0008` is additive and uses the existing checksum-verified,
+  transactional migration runner. Applied migration files are not edited.
 - A database connection loss around `COMMIT` can leave the client unsure
   whether the transaction committed. Existing domain revisions do not resolve
   that uncertainty for generated-ID creation.
@@ -31,7 +67,7 @@ and [ADR-0006](decisions/ADR-0006-durable-api-idempotency.md).
   self-service creation, authorizes tenant creation, provides an admission
   guard, or replaces membership authorization.
 
-## 2. Proposed key and request identity
+## 2. Approved key and request identity boundaries
 
 Require exactly one `Idempotency-Key` header on each create request once the
 contract is implemented. Proposed format:
@@ -50,26 +86,31 @@ tenant membership, role, or permission as part of key scope or authorization.
 
 Scope uniqueness as follows:
 
-| Operation     | Uniqueness scope                                                                                                                                |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Policy create | `policy.create.v1` + authenticated internal identity ID + authorized tenant ID + key fingerprint                                                |
-| Tenant create | `tenant.create.v1` + authenticated internal identity ID + key fingerprint; tenant scope is platform-level because the tenant does not yet exist |
+| Operation     | Uniqueness scope                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------ |
+| Policy create | `policy.create.v1` + authenticated internal identity ID + authorized tenant ID + key fingerprint |
+| Tenant create | Deferred; excluded from the product-owner-approved initial implementation scope                  |
 
-Use operation-specific namespaces/tables so the same random key can be used
-for different operations or policy tenants without collision. A duplicate
-within one scope is the same logical operation. Do not include an untrusted
-caller-supplied actor or tenant membership claim.
+Use operation-specific namespaces/tables so a policy key is scoped to the
+authenticated identity and authorized tenant. A duplicate within that scope is
+the same logical operation. Do not include an untrusted caller-supplied actor
+or tenant membership claim. Any future tenant-create idempotency requires a
+separate product-owner decision and ADR update.
 
 Store a domain-separated SHA-256 fingerprint of the high-entropy key, not the
 raw key. The request digest is a separate HMAC-SHA-256 over the canonical
 request and uses a server-held, versioned digest key. This keyed digest avoids
 making low-entropy or guessable request fields testable through an offline
 dictionary against the database. All serving replicas must use the same
-configured key ring. Missing digest-key configuration fails create requests
-closed with a generic `503`; there is no unhashed or unkeyed fallback. Store
-the digest key identifier, never the secret. Retain each old digest key while
-any corresponding record remains, or require an approved migration strategy
-before retiring it. Do not log request digests.
+configured key ring. Before mutation-route integration, the HMAC ring is
+optional so existing API operation does not require unused secrets. Both
+configuration variables must be present together if configuring a ring.
+Any future operation that requires HMAC must obtain the ring through the
+fail-closed typed accessor; absent current or referenced historical keys must
+never fall back to another key or an unkeyed digest. Store the digest key
+identifier, never the secret. Retain each old digest key while any corresponding
+record remains, or require an approved migration strategy before retiring it.
+Do not log request digests.
 
 Build the request digest from the API operation/version and the validated,
 normalized command that determines the new resource:
@@ -90,71 +131,92 @@ normalized command that determines the new resource:
    normalized body fields that affect creation. Do not hash authorization
    claims or transient headers.
 
-The API must enforce the approved maximum request-body size before retaining
-or canonicalizing input. The current API configuration does not define an
-idempotency-specific request-size policy; a size limit and its owner decision
-are required before implementation. Do not persist the submitted body.
+The API enforces an explicit 1 MiB transport limit of 1,048,576 UTF-8 bytes
+through Fastify's `bodyLimit` setting and the raw JSON helper independently
+checks the same limit before parsing or canonicalizing input. A future
+oversized policy-create request must return `413 PAYLOAD_TOO_LARGE`. Domain-valid
+policy data may exceed this HTTP transport limit because the limit is an
+HTTP transport envelope constraint and is separate from policy-domain limits. Do not
+persist the submitted body.
+
+### 2.1. Implemented key-ring behavior and rotation
+
+HMAC configuration is runtime-only. It accepts a stable current key identifier
+and a JSON key ring supplied through `HMAC_CURRENT_KEY_ID` and
+`HMAC_KEYS_JSON`. Each secret is base64url-encoded and must provide at least
+32 bytes. When a ring is configured, configuration rejects a missing or
+unknown current key, duplicate or malformed identifiers, malformed base64url,
+and insufficient key material. The ring may be absent before mutation-route
+integration; any operation that requires it fails closed through the typed
+unavailable outcome described above.
+
+Generated SHA-256 HMAC digests use the canonical 43-character unpadded
+Base64url encoding for exactly 32 bytes. Verification rejects padding,
+whitespace, punctuation, noncanonical encodings, and any value that does not
+decode and re-encode to the exact original text before constant-time
+comparison. Malformed digest text is a mismatch; a syntactically valid
+historical key ID absent from the configured ring remains unavailable.
+
+Safe rotation procedure:
+
+1. Introduce the new version to every serving instance.
+2. Switch the current key identifier only after the new key is available on
+   every serving instance.
+3. Retain older keys while any records or replay guarantees reference them.
+4. Retire a historical key only after an approved record-migration or retention
+   procedure proves it is no longer needed.
 
 ## 3. Persistence architecture
 
-### Decision recommendation: operation-specific PostgreSQL records
+### Approved initial architecture: operation-specific PostgreSQL records
 
-Two approaches were considered:
+For the approved policy-create-only scope, operation-specific PostgreSQL
+records are used within the existing policy repository transaction. A future
+tenant-create operation is excluded and is not authorized by this design.
+Alternatives considered:
 
 - **One shared idempotency table/repository:** shares indexes and replay code,
   but mixes a tenant-scoped policy operation with pre-tenant, identity-scoped
   tenant creation. It requires complex nullable/platform scope handling,
   distinct RLS policies, and different result foreign keys.
-- **Operation-specific records:** separate policy-create and tenant-create
-  records use the same PostgreSQL database and shared canonicalization,
-  fingerprint, and response rules, but retain each repository's transaction,
-  authorization, tenant scope, and RLS boundary.
+- **Operation-specific records:** the initial policy-create record is isolated
+  from any future operation's data, transaction, authorization, and RLS
+  boundary. Tenant-create idempotency is deferred.
 
-Recommend operation-specific tables and repository transaction methods in
-the existing PostgreSQL repositories. Do not create a standalone idempotency
-service or external cache. The existing policy and tenant repositories own
-separate transaction callbacks; the record must be written using the same
-database connection and transaction as its corresponding resource creation.
-Pure application helpers for canonicalization and digest computation may be
-shared, but may not own or commit a separate transaction.
+The approved approach is an operation-specific policy table and repository
+transaction methods. Do not create a standalone idempotency service or external
+cache. The record must be written using the same database connection and
+transaction as policy creation. Pure application helpers for canonicalization
+and digest computation may be shared, but may not own or commit a separate
+transaction.
 
-The forward migration should add logical records with:
+Migration `0008_policy_create_idempotency.sql` adds the policy-create record
+with:
 
 - A tenant-scoped policy-create record keyed uniquely by tenant ID, verified
-  internal identity ID, and key fingerprint; store the request digest/key ID,
-  policy ID, first version number, and creation timestamp. Reference the
-  tenant and verified internal identity with the corresponding foreign keys.
-- A platform-scoped tenant-create record keyed uniquely by verified internal
-  identity ID and key fingerprint; store the digest/key ID, generated tenant
-  ID, and creation timestamp. Reference the verified internal identity with
-  its foreign key.
-- Foreign keys to the resulting policy aggregate/tenant, deferred until
-  commit so the reservation can be inserted before the resource in the same
-  transaction. Use `ON DELETE RESTRICT` consistent with existing lifecycle
-  data; do not make a resource deletion possible through idempotency cleanup.
+  internal identity ID, operation/version, and key fingerprint. Store the
+  request digest/key ID, reservation/completion state, stable policy reference,
+  and minimal timestamps. The implemented record references the tenant,
+  verified identity, and completed policy version.
 - Constraints ensuring only a complete successful result can commit. A
   reservation with no resource outcome exists only uncommitted inside the
   creating transaction; it must never be visible as a durable `pending`
   result.
-- Forced RLS and explicit least-privilege grants. Policy records must be
-  scoped to both the transaction-local tenant and verified identity settings.
-  Tenant-create records must be scoped to the verified identity setting and
-  must not depend on a tenant setting that does not exist until creation.
-  RLS is defense in depth: transaction-local settings are set by the
+- Forced RLS and explicit least-privilege grants. Policy records are scoped to
+  both transaction-local tenant and verified identity settings. RLS is defense
+  in depth: transaction-local settings are set by the
   application role and are not proof of identity. Application authorization
   remains mandatory.
-- Uniqueness indexes for each exact scope above, plus only the operational
-  indexes justified by query and cleanup plans. Parameterize all database
-  queries.
+- A uniqueness constraint for the exact policy scope above, plus only
+  operational indexes justified by query and cleanup plans. Parameterize all
+  database queries.
 
-Add repository transaction operations that reserve and resolve the key and
-persist its outcome inside the existing transaction. For policy creation,
-these belong on the transaction-scoped policy repository port and must share
-the transaction that authorizes `policy:create` and writes the policy,
-version, and lifecycle event. For tenant creation, add equivalent narrow
-operations to the tenant repository transaction; do not expose a raw
-`PoolClient` to services or route handlers. Tenant admission consumption,
-where separately approved under ADR-0005, shares that same transaction.
+The PostgreSQL repository exposes transaction-scoped operations to locate
+reservation metadata, attempt a unique reservation, retrieve existing state,
+and record a completed stable reference. These operations belong to the
+existing policy transaction boundary and are not yet integrated into an HTTP
+mutation route or end-to-end create flow. Do not expose a raw `PoolClient` to
+services or route handlers.
 
 The key record should contain only the key fingerprint, keyed request digest
 and key ID, trusted scope identifiers, stable resource reference, and minimal
@@ -164,30 +226,27 @@ records.
 
 ## 4. Transaction and concurrency contract
 
-For either operation, the transaction follows this sequence:
+For policy creation, the approved transaction contract is:
 
 1. Authenticate and derive the active internal identity from verified server
    context. Validate the request and key and compute the canonical digest
    before database writes.
 2. Begin the existing PostgreSQL transaction. Recheck current authorization
    in that transaction before looking up or returning a stored outcome.
-3. Generate a candidate resource ID and insert the complete key/scope/digest/
-   resource-reference record. Its resource foreign key is deferred until
-   commit. The unique constraint serializes identical scoped keys.
+3. Generate a candidate resource ID and attempt a reservation. The unique
+   constraint serializes identical scoped keys.
 4. If the reservation is new, perform only that operation's creation work.
-   Policy creation persists the aggregate, version 1, and successful
-   lifecycle event. Tenant creation rechecks active identity and the approved
-   tenant-creation authorization/admission path, then persists tenant, owner
-   membership, event, and idempotency record atomically.
-5. Commit all writes together. Any exception, denied admission, conflict, or
-   failed lifecycle event rolls back the resource, event, budget consumption,
-   and key record.
+   Policy creation persists the aggregate, version 1, successful lifecycle
+   event, and completed outcome atomically.
+5. Commit all writes together. Any exception, conflict, or failed lifecycle
+   event rolls back the resource, event, and key record.
 
-The candidate ID generated by a losing concurrent request is discarded and
-never disclosed. A unique-index conflict must not be treated as success until
-the existing committed record is read and its digest and current authorization
-are checked. Database uniqueness remains the correctness boundary across
-replicas.
+This behavior is an accepted target contract for Task 06.4, not implemented
+end-to-end by Task 06.3. The candidate ID generated by a losing concurrent
+request is discarded and never disclosed. A unique-index conflict must not be
+treated as success until the existing committed record is read and its digest
+and current authorization are checked. Database uniqueness remains the
+correctness boundary across replicas.
 
 An uncommitted reservation is invisible to other transactions. A concurrent
 same-key request waits on the uniqueness conflict:
@@ -207,21 +266,23 @@ same-key request waits on the uniqueness conflict:
 The existing repositories already commit resource and corresponding lifecycle
 event atomically. Idempotency outcome must join—not replace—that guarantee.
 A completed idempotency record without its resource/event, or a resource/event
-without its record, must be impossible after commit.
+without its record, must be impossible after commit. This atomic create contract
+and the bounded concurrent wait are not yet integrated or accepted as
+implemented behavior.
 
 ## 5. Replay and error contract
 
 Do not store or promise the original HTTP response snapshot. Store a stable
 resource reference and return the following proposed behavior:
 
-| Case                                                        | Proposed response                                                                                                                                                                                                                                                                                                        |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A. First successful request                                 | Existing create response: `201 Created`, its normal response body, and `Location`. Commit resource, lifecycle event, tenant admission consumption if applicable, and idempotency outcome atomically.                                                                                                                     |
-| B. Repeated key and same canonical request                  | `200 OK`, `Idempotency-Replayed: true`, and a minimal body containing the stable resource URI/reference only. Do not repeat the original policy definition or tenant snapshot. The caller follows the reference with an ordinary authorized `GET`, which returns current state, not the original creation-time snapshot. |
-| C. Same scoped key, different canonical request             | `409 IDEMPOTENCY_KEY_REUSED`, generic envelope, no resource identifier or stored body. Do not mutate state or consume a tenant admission budget.                                                                                                                                                                         |
-| D. Same key while first request is executing                | Wait on the unique reservation up to the approved lock wait. If it commits, return case B or C. If it rolls back, this request may become case A. If the wait expires, return `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` with no resource details.                                                                            |
-| E. Client retries after commit but acknowledgement was lost | The committed resource and outcome are both present. After fresh authentication and authorization, same key/body returns case B; a changed body returns case C. If the database is unavailable, fail closed with `503` and resolve only after availability returns.                                                      |
-| F. Retry after failed/rolled-back transaction               | No durable key outcome, resource, successful event, or tenant budget consumption remains. A retry may become a new first request and return case A, or receive the current validation/authorization/admission failure. Deterministic errors are not cached as successful outcomes.                                       |
+| Case                                                        | Proposed response                                                                                                                                                                                                                                                                                            |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A. First successful request                                 | Existing policy-create response: `201 Created`, its normal response body, and `Location`. The future route must commit the policy, lifecycle event, and idempotency outcome atomically.                                                                                                                      |
+| B. Repeated key and same canonical request                  | `200 OK`, `Idempotency-Replayed: true`, and a minimal body containing the stable policy resource URI/reference only. Do not repeat the original policy definition. The caller follows the reference with an ordinary authorized `GET`, which returns current state, not the original creation-time snapshot. |
+| C. Same scoped key, different canonical request             | `409 IDEMPOTENCY_KEY_REUSED`, generic envelope, no resource identifier or stored body. Do not mutate state.                                                                                                                                                                                                  |
+| D. Same key while first request is executing                | Wait on the unique reservation up to the approved lock wait. If it commits, return case B or C. If it rolls back, this request may become case A. If the wait expires, return `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` with no resource details.                                                                |
+| E. Client retries after commit but acknowledgement was lost | The committed resource and outcome are both present. After fresh authentication and authorization, same key/body returns case B; a changed body returns case C. If the database is unavailable, fail closed with `503` and resolve only after availability returns.                                          |
+| F. Retry after failed/rolled-back transaction               | No durable key outcome, resource, or successful event remains. A retry may become a new first request and return case A, or receive the current validation/authorization failure. Deterministic errors are not cached as successful outcomes.                                                                |
 
 Policy replay must revalidate the current authenticated internal identity,
 active tenant membership, and current `policy:create` permission inside the
@@ -230,18 +291,12 @@ same transaction. Before returning a resource reference, also require current
 cross-tenant, use the normal non-enumerating `404` behavior. Do not broaden
 the existing role/permission matrix.
 
-Tenant-create replay must revalidate the current active internal identity and
-the current dedicated tenant-creation authorization policy. It must also
-verify current active membership and `tenant:read` access to the stored
-tenant before returning its reference; inaccessible/revoked/cross-tenant
-results are not disclosed. A replay must not consume the admission budget a
-second time. The admission decision and tenant-creation authorization remain
-separate from membership authorization and from the idempotency mechanism.
+Tenant-create replay is out of scope and is not authorized by this ADR's
+initial implementation.
 
 Malformed key or request: `400`. Authentication and policy authorization use
 the current policy API contract. Key mismatch and bounded in-progress wait:
-`409`. Admission exhaustion for a new tenant operation: the separately
-approved ADR-0005 response (proposed `429`). Digest configuration,
+`409`. Digest configuration,
 authentication/authorization dependency, or PostgreSQL unavailability:
 generic `503`, no fallback to unprotected creation. Never return internal SQL,
 keys, digests, stored policy content, or whether another principal owns a
@@ -249,7 +304,10 @@ matching key.
 
 ## 6. Retention and cleanup
 
-No retention duration is selected or approved by this design.
+The product owner approved the v1 architecture boundary that a compact
+successful outcome remains associated with the resource lifetime, with no
+automatic cleanup in v1. Detailed retention operations, monitoring, backup,
+key rotation and capacity still require specialist review.
 
 Alternatives:
 
@@ -262,18 +320,13 @@ Alternatives:
    with successful creates and old digest-key material may need to remain
    available.
 
-Recommend retaining the minimal successful outcome/tombstone for the lifetime
-of the created resource, with no automatic deletion in the first
-implementation. Existing policy and tenant schemas restrict resource deletion;
-therefore this avoids a hidden expiry window and makes uncertain-commit retries
-reliable. This is a recommendation, not an approved retention policy. The
-product owner and security owner must approve retention and client retry
-expectations; the database/platform owner must approve capacity monitoring,
-backup, key rotation, and any cleanup procedure. If finite retention is later
-approved, explicitly define the end of the guarantee and require cleanup to
-serialize with reservation on the same unique scope. Cleanup must never delete
-a live or uncommitted reservation or silently allow reuse during the approved
-active period.
+Retain only the minimal successful outcome for the lifetime of the created
+policy resource, with no automatic deletion in v1. This avoids a hidden expiry
+window and makes uncertain-commit retries reliable. No automatic cleanup is
+approved for the initial implementation. Any finite retention or cleanup
+requires an explicit ADR/product-owner change, documented guarantee expiry,
+and specialist review. Cleanup must never delete a live or uncommitted
+reservation or silently allow reuse during an approved active period.
 
 Measure record count, growth rate, lock wait/timeout, conflict rate, replay
 rate, and digest-key age without logging keys, digests, request bodies, or
@@ -283,26 +336,30 @@ rate-limiting system for this feature.
 
 ## 7. Migration, rollout, and backfill
 
-- Add a new additive migration after `0007` (next sequence `0008` if no
-  migration is added before implementation). Never edit applied migration
-  history. Migration must be transactional and covered by the existing
-  checksum/advisory-lock migration runner.
-- The new tables have no historical request keys to backfill: previous
-  policy and tenant creation requests did not carry them. Existing resources
-  remain valid but cannot be retroactively associated with a client key.
-  Tenant quota-event backfill is a separate ADR-0005 concern.
-- Roll out schema before code that requires it. Enable create idempotency only
-  after every serving instance uses the new transaction contract. No mixed
-  old/new writer period may expose a route that bypasses reservation. Missing
-  tables, digest configuration, or required transaction methods fail closed;
-  never fall back to a create without idempotency.
-- Before enabling tenant creation, separately approve and implement ADR-0005's
-  fail-closed creation authorizer and admission guard. Idempotency does not
-  protect against identity farming or authorize self-service.
+- Additive migration `0008_policy_create_idempotency.sql` is implemented;
+  it adds only policy-create persistence. It is transactional and covered by
+  the existing checksum/advisory-lock migration runner. Never edit applied
+  migration history.
+- The new table has no historical request keys to backfill: previous policy
+  creation requests did not carry them. Existing resources remain valid but
+  cannot be retroactively associated with a client key.
+- Roll out schema before code that requires it. The persistence methods exist,
+  but no create route currently uses them. Do not expose an idempotent create
+  route until all writers use the new transaction contract and fail closed on
+  missing schema, digest configuration, or required transaction methods.
+- Tenant creation remains hard-disabled under ADR-0005. Tenant-create
+  idempotency is deferred and does not authorize self-service.
 
 ## 8. Required verification
 
-Add unit and PostgreSQL integration tests for both operations covering:
+Task 06.3's persistence tests have run against an isolated PostgreSQL 17
+database: 26 integration tests passed, including fresh migration, upgrade,
+checksum/repeat, rollback, restricted-role grants, RLS isolation, constraints,
+and persistence lifecycle/data-minimization checks. Full create/replay and
+concurrency acceptance remains for Tasks 06.4–06.5. Tenant-create tests are
+excluded from this approved scope.
+
+The remaining end-to-end policy-create verification must cover:
 
 - First create stores exactly one resource, successful lifecycle event, and
   outcome in one transaction.
@@ -322,39 +379,41 @@ Add unit and PostgreSQL integration tests for both operations covering:
   rollback.
 - Simulate connection/acknowledgement loss after commit, then retry and
   confirm replay; simulate rollback and confirm retry can create once.
-- Current membership/permission, identity status, tenant-creation
-  authorization, and tenant-read access are rechecked on replay. Revoked,
-  suspended, inactive, cross-tenant, and unauthorized callers cannot retrieve
-  stored resource references.
-- Tenant admission is consumed only for a newly reserved create and commits
-  or rolls back atomically with the tenant. A replay does not consume quota.
-- RLS, unique constraints, key scope separation across principal/tenant/
-  operation, digest-key rotation behavior, lock timeout classification, and
+- Current membership/permission and identity status are rechecked on replay.
+  Revoked, suspended, inactive, cross-tenant, and unauthorized callers cannot
+  retrieve stored resource references.
+- RLS, unique constraints, key scope separation across principal/tenant,
+  operation/version constraints, digest-key rotation behavior, lock timeout classification, and
   database unavailability all fail closed.
 - Logs and errors contain no raw key, request body, digest, token, or sensitive
   resource content.
 
-## 9. Decisions required before implementation
+## 9. Remaining detailed decisions, reviews, and acceptance
 
-Approval is required from:
+The product-owner-approved architecture and operation scope are recorded in
+ADR-0006 on 2026-12-05. The following detailed approvals, operational decisions,
+and implementation evidence remain outstanding:
 
-- **Product owner:** exact client retry guarantee, finite or resource-lifetime
-  retention, replay response/reference shape, tenant creation retry behavior,
-  and whether legacy clients may call create without keys.
-- **Security owner:** scope and entropy requirements, digest-key custody and
-  rotation, request canonicalization, replay authorization, and whether
-  retaining key fingerprints/outcomes for the resource lifetime is acceptable.
-- **API/product owner:** maximum request-body size and treatment of duplicate
-  JSON/header fields.
-- **Database/platform owner:** migration/RLS/grants, reservation lock-wait
-  duration, capacity/monitoring, cleanup/backup, and digest-key rollout.
-- **Tenant provisioning owner:** tenant-creation authorization and admission
-  approval under ADR-0005. Membership permissions do not make this decision.
+- **Product/API owner:** confirm client compatibility and retry expectations
+  before route integration. No tenant-create idempotency or tenant creation
+  activation is approved.
+- **Security/operations:** secret custody source, key generation, rotation,
+  recovery, historical-key retention operations, telemetry redaction, and
+  retained metadata review.
+- **Database/platform:** exact application-role grants and role attributes,
+  migration review, capacity/monitoring thresholds, backups, and recovery.
+  Task 06.3 integration tests exercise the proposed restricted role; this is
+  not specialist approval of production grants.
+- **Load testing:** choose the configurable bounded reservation wait from
+  measured behavior. The exact numerical timeout remains unapproved; two
+  seconds is not a fixed approved value.
+- **Implementation/acceptance:** complete the same-transaction create flow,
+  current-authorization replay, bounded waiting, and Task 06.5 test and
+  independent acceptance work. Task 06.3 implementation is reported complete
+  pending independent acceptance.
 
-Until these decisions are approved and the migration, repository/service
-integration, and tests are implemented, this document is a proposal only.
-Neither current policy creation nor current tenant creation has durable
-idempotency protection.
+Task 06.3 does not provide durable idempotency protection to an HTTP create
+endpoint. Task 06.4 and Task 06.5 remain not started; Phase 1 is not complete.
 
 ## References
 

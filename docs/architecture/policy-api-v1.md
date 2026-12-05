@@ -22,12 +22,11 @@ The [Phase 1 plan](../roadmap/phase-1-security-core-plan.md) and
 [phase tracker](../roadmap/phase-tracker.md) remain authoritative for status
 and acceptance.
 
-The existing tenant-creation endpoint is currently enabled whenever its
-authenticated tenant repository is configured; it has no code-level
-self-service disable switch, admission guard, or durable quota. The proposed
-disabled-by-default design below is **not implemented** and does not protect
-the current endpoint. Public exposure of this endpoint remains blocked until
-an approved guard is implemented and verified.
+The tenant-creation endpoint now authenticates requests and returns
+`403 TENANT_CREATION_DISABLED`; no configuration enables it. This hard-disabled
+route is an interim fail-closed boundary, not the admission guard proposed
+below. No admission authorizer or durable quota exists. Public self-service
+remains blocked until an approved guard is implemented and verified.
 
 ## 1. Existing implementation to reuse
 
@@ -642,9 +641,10 @@ retention, locking, migration, and replay contract are specified in
 [Durable API idempotency v1](idempotency-v1.md); these are not existing
 capabilities.
 
-The current `POST /v1/tenants` operation also generates a server-side tenant
-ID and has no idempotency contract. A tenant-create abuse budget would not
-prevent duplicate tenants after an ambiguous timeout. Tenant-create
+The underlying tenant repository operation generates a server-side tenant ID
+and has no idempotency contract; its HTTP route is currently hard-disabled.
+A tenant-create abuse budget would not prevent duplicate tenants after an
+ambiguous timeout. Tenant-create
 idempotency is a separate operation-specific transaction record in the
 proposed [durable design](idempotency-v1.md), requiring the same explicit
 review and implementation. Neither proposal enables self-service or changes
@@ -693,23 +693,18 @@ evaluation decision an execution authorization.
 
 ### Current behavior
 
-When authentication and persistence are configured, `POST /v1/tenants`
-currently permits any authenticated active internal identity to create a
-tenant and become its initial owner. `TenantPostgresRepository.createTenant`
-checks that the internal identity is active and then creates the tenant,
-initial owner membership, and tenant-created event in one PostgreSQL
-transaction. There is no tenant-create permission separate from membership
-permissions, no code-level self-service disable switch, no admission guard,
-durable quota, or rate limit. `loadConfig` does not define tenant-creation
-controls. `server.ts` only constructs the tenant repository when
-authentication and `DATABASE_URL` are configured. `buildApp` does not enable
-`trustProxy` by default; the production server passes empty Fastify options.
+`POST /v1/tenants` now authenticates the request and then returns
+`403 TENANT_CREATION_DISABLED`, regardless of configured persistence or
+request body. No configuration enables this route. The repository transaction
+still implements atomic tenant, initial-owner-membership, and event creation,
+but the API no longer exposes that operation. No tenant-create permission,
+admission guard, durable quota, or rate limit is implemented. `buildApp` does
+not enable `trustProxy` by default; the production server passes empty Fastify
+options.
 
-The endpoint must not be described as protected by the proposed admission
-architecture. The disabled-by-default behavior in ADR-0005 is a recommendation
-only; ADR-0005 establishes no current code-level switch. Public deployment or
-exposure of self-service tenant creation remains blocked until an approved
-guard is implemented, configured fail-closed, and verified.
+The route remains disabled until an approved admission design is implemented,
+configured fail-closed, and verified. This hard-disabled route is an interim
+fail-closed control, not an admission guard or approval of ADR-0005.
 
 Authentication proves an identity; it is not an abuse control. Tenant
 membership permissions govern operations inside an existing tenant and must

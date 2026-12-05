@@ -56,6 +56,11 @@ try {
     );
     await adminPool.query(alterRole.rows[0]!.statement);
   }
+  const secureRole = await adminPool.query<{ statement: string }>(
+    `SELECT format('ALTER ROLE %I NOSUPERUSER NOBYPASSRLS', $1::text) AS statement`,
+    [roleName],
+  );
+  await adminPool.query(secureRole.rows[0]!.statement);
 
   await migratePolicyDatabase(adminPool);
   const database = await adminPool.query<{ name: string }>(
@@ -95,6 +100,15 @@ try {
   );
   await adminPool.query(
     `GRANT UPDATE (lock_marker) ON external_identities, tenants, tenant_memberships TO "${roleName.replaceAll('"', '""')}"`,
+  );
+  await adminPool.query(
+    `GRANT SELECT ON policy_create_idempotency TO "${roleName.replaceAll('"', '""')}"`,
+  );
+  await adminPool.query(
+    `GRANT INSERT (tenant_id, identity_id, operation, operation_version, key_fingerprint, request_digest, hmac_key_id, state) ON policy_create_idempotency TO "${roleName.replaceAll('"', '""')}"`,
+  );
+  await adminPool.query(
+    `GRANT UPDATE (state, policy_id, policy_version, completed_at) ON policy_create_idempotency TO "${roleName.replaceAll('"', '""')}"`,
   );
   console.info("Disposable policy PostgreSQL integration database is ready.");
 } catch (error) {

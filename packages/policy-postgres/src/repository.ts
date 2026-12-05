@@ -73,6 +73,16 @@ type PolicySummaryRow = QueryResultRow & {
   active_version_number: number | null;
 };
 
+type PolicyCreateIdempotencyRow = QueryResultRow & {
+  state: string;
+  request_digest: string;
+  hmac_key_id: string;
+  policy_id: string | null;
+  policy_version: number | null;
+  created_at: Date | string;
+  completed_at: Date | string | null;
+};
+
 const versionColumns = `
   tenant_id, policy_id, version_number, definition, lifecycle_state, revision,
   created_by, last_modified_by, created_at, last_modified_at, published_at,
@@ -91,12 +101,24 @@ function isManagementError(
   );
 }
 
-function isPgError(error: unknown): error is { code: string } {
+const expectedPolicyUniqueConflicts = new Set([
+  "policies_pkey",
+  "policy_versions_pkey",
+  "policy_versions_one_active_per_policy",
+  "policy_lifecycle_events_pkey",
+]);
+
+function isExpectedPolicyUniqueConflict(
+  error: unknown,
+): error is { code: "23505"; constraint: string } {
   return (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
-    typeof error.code === "string"
+    error.code === "23505" &&
+    "constraint" in error &&
+    typeof error.constraint === "string" &&
+    expectedPolicyUniqueConflicts.has(error.constraint)
   );
 }
 
@@ -104,10 +126,7 @@ function mapDatabaseError(error: unknown): Error {
   if (isManagementError(error)) {
     return error;
   }
-  if (
-    isPgError(error) &&
-    ["23505", "23503", "23514", "40001", "40P01"].includes(error.code)
-  ) {
+  if (isExpectedPolicyUniqueConflict(error)) {
     return new PolicyRepositoryConflict();
   }
   return new PolicyPostgresUnavailable();
@@ -123,6 +142,66 @@ function timestamp(value: Date | string): string {
 
 function optionalTimestamp(value: Date | string | null): string | undefined {
   return value === null ? undefined : timestamp(value);
+}
+
+function assertPolicyCreateIdempotencyInput(
+  input: PolicyCreateIdempotencyReservationInput,
+): void {
+  if (!/^v1:[0-9a-f]{64}$/.test(input.keyFingerprint)) {
+    throw new PolicyManagementError("INVALID_INPUT");
+  }
+  if (
+    typeof input.requestDigest !== "string" ||
+    !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(input.requestDigest) ||
+    Buffer.from(input.requestDigest, "base64url").toString("base64url") !==
+      input.requestDigest ||
+    typeof input.hmacKeyId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(input.hmacKeyId)
+  ) {
+    throw new PolicyManagementError("INVALID_INPUT");
+  }
+}
+
+function policyCreateIdempotencyRecordFromRow(
+  row: PolicyCreateIdempotencyRow,
+): PolicyCreateIdempotencyRecord {
+  if (
+    (row.state !== "PENDING" && row.state !== "COMPLETED") ||
+    typeof row.request_digest !== "string" ||
+    typeof row.hmac_key_id !== "string"
+  ) {
+    throw new PolicyManagementError("CORRUPT_RECORD");
+  }
+  if (row.state === "PENDING") {
+    if (
+      row.policy_id !== null ||
+      row.policy_version !== null ||
+      row.completed_at !== null
+    ) {
+      throw new PolicyManagementError("CORRUPT_RECORD");
+    }
+    return {
+      state: "PENDING",
+      requestDigest: row.request_digest,
+      hmacKeyId: row.hmac_key_id,
+      createdAt: timestamp(row.created_at),
+    };
+  }
+  if (
+    row.policy_id === null ||
+    row.policy_version !== 1 ||
+    row.completed_at === null
+  ) {
+    throw new PolicyManagementError("CORRUPT_RECORD");
+  }
+  return {
+    state: "COMPLETED",
+    requestDigest: row.request_digest,
+    hmacKeyId: row.hmac_key_id,
+    policyReference: { policyId: row.policy_id, version: 1 },
+    createdAt: timestamp(row.created_at),
+    completedAt: timestamp(row.completed_at),
+  };
 }
 
 function versionFromRow(row: VersionRow): PolicyVersionRecord {
@@ -237,11 +316,92 @@ function assertEventScope(
   }
 }
 
-class PostgresPolicyTransaction {
+class PostgresPolicyTransaction implements PolicyPostgresTransaction {
   private tenantId?: string;
   private identityId?: string;
 
   constructor(private readonly client: PoolClient) {}
+
+  async attemptPolicyCreateIdempotencyReservation(
+    input: PolicyCreateIdempotencyReservationInput,
+  ): Promise<PolicyCreateIdempotencyReservationAttempt> {
+    assertPolicyCreateIdempotencyInput(input);
+    const { tenantId, identityId } = this.requireIdempotencyContext();
+    const result = await this.client.query(
+      `INSERT INTO policy_create_idempotency (
+         tenant_id, identity_id, operation, operation_version,
+         key_fingerprint, request_digest, hmac_key_id, state
+       ) VALUES ($1, $2, 'policy.create', 1, $3, $4, $5, 'PENDING')
+       ON CONFLICT (
+         tenant_id, identity_id, operation, operation_version, key_fingerprint
+       ) DO NOTHING`,
+      [
+        tenantId,
+        identityId,
+        input.keyFingerprint,
+        input.requestDigest,
+        input.hmacKeyId,
+      ],
+    );
+    return result.rowCount === 1
+      ? { status: "RESERVED" }
+      : { status: "EXISTS" };
+  }
+
+  async getPolicyCreateIdempotencyReservation(
+    keyFingerprint: string,
+  ): Promise<PolicyCreateIdempotencyRecord | undefined> {
+    if (!/^v1:[0-9a-f]{64}$/.test(keyFingerprint)) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    const { tenantId, identityId } = this.requireIdempotencyContext();
+    const result = await this.client.query<PolicyCreateIdempotencyRow>(
+      `SELECT state, request_digest, hmac_key_id, policy_id, policy_version,
+              created_at, completed_at
+       FROM policy_create_idempotency
+       WHERE tenant_id = $1 AND identity_id = $2
+         AND operation = 'policy.create' AND operation_version = 1
+         AND key_fingerprint = $3`,
+      [tenantId, identityId, keyFingerprint],
+    );
+    const row = result.rows[0];
+    return row === undefined
+      ? undefined
+      : policyCreateIdempotencyRecordFromRow(row);
+  }
+
+  async completePolicyCreateIdempotencyReservation(input: {
+    keyFingerprint: string;
+    policyId: string;
+    policyVersion: 1;
+  }): Promise<void> {
+    if (
+      !/^v1:[0-9a-f]{64}$/.test(input.keyFingerprint) ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.policyId) ||
+      input.policyVersion !== 1
+    ) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    const { tenantId, identityId } = this.requireIdempotencyContext();
+    const result = await this.client.query(
+      `UPDATE policy_create_idempotency
+       SET state = 'COMPLETED', policy_id = $4, policy_version = $5,
+           completed_at = clock_timestamp()
+       WHERE tenant_id = $1 AND identity_id = $2
+         AND operation = 'policy.create' AND operation_version = 1
+         AND key_fingerprint = $3 AND state = 'PENDING'`,
+      [
+        tenantId,
+        identityId,
+        input.keyFingerprint,
+        input.policyId,
+        input.policyVersion,
+      ],
+    );
+    if (result.rowCount !== 1) {
+      throw new PolicyRepositoryConflict();
+    }
+  }
 
   async getPolicySummary(
     tenantId: string,
@@ -852,6 +1012,16 @@ class PostgresPolicyTransaction {
     return parsed.data;
   }
 
+  private requireIdempotencyContext(): {
+    tenantId: string;
+    identityId: string;
+  } {
+    if (this.tenantId === undefined || this.identityId === undefined) {
+      throw new PolicyManagementError("INVALID_INPUT");
+    }
+    return { tenantId: this.tenantId, identityId: this.identityId };
+  }
+
   private async setTenant(tenantId: string): Promise<void> {
     if (this.tenantId !== undefined && this.tenantId !== tenantId) {
       throw new PolicyManagementError("INVALID_INPUT");
@@ -999,7 +1169,45 @@ class PostgresPolicyTransaction {
 }
 
 export interface PolicyPostgresRepository extends PolicyRepository {
+  transact<T>(
+    work: (transaction: PolicyPostgresTransaction) => Promise<T>,
+  ): Promise<T>;
   close(): Promise<void>;
+}
+
+export type PolicyPostgresTransaction = PolicyRepositoryTransaction &
+  PolicyCreateIdempotencyTransaction;
+
+export type PolicyCreateIdempotencyReservationInput = {
+  keyFingerprint: string;
+  requestDigest: string;
+  hmacKeyId: string;
+};
+
+export type PolicyCreateIdempotencyReservationAttempt =
+  { status: "RESERVED" } | { status: "EXISTS" };
+
+export type PolicyCreateIdempotencyRecord = {
+  state: "PENDING" | "COMPLETED";
+  requestDigest: string;
+  hmacKeyId: string;
+  policyReference?: { policyId: string; version: 1 };
+  createdAt: string;
+  completedAt?: string;
+};
+
+export interface PolicyCreateIdempotencyTransaction {
+  attemptPolicyCreateIdempotencyReservation(
+    input: PolicyCreateIdempotencyReservationInput,
+  ): Promise<PolicyCreateIdempotencyReservationAttempt>;
+  getPolicyCreateIdempotencyReservation(
+    keyFingerprint: string,
+  ): Promise<PolicyCreateIdempotencyRecord | undefined>;
+  completePolicyCreateIdempotencyReservation(input: {
+    keyFingerprint: string;
+    policyId: string;
+    policyVersion: 1;
+  }): Promise<void>;
 }
 
 export function createPolicyPostgresRepository(
@@ -1027,7 +1235,7 @@ export function createPolicyPostgresRepository(
       await pool.end();
     },
     async transact<T>(
-      work: (transaction: PolicyRepositoryTransaction) => Promise<T>,
+      work: (transaction: PolicyPostgresTransaction) => Promise<T>,
     ): Promise<T> {
       let client: PoolClient;
       try {

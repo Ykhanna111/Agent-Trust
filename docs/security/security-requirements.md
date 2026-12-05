@@ -49,7 +49,12 @@ not a claim the phase is complete.
 - **Phase / status:** Phase 1.4; Partially implemented (jose verifies signed
   `at+jwt` tokens for `/v1/me` and tests rejection paths. No real provider is
   configured, and the requirement's session lifecycle, MFA/step-up, and
-  protected product APIs are not implemented).
+  protected product APIs are not implemented). Product-owner decision dated
+  2026-12-05 retains all P0 controls and the production-exposure gate:
+  account-scoped production API exposure remains blocked until live
+  identity-provider integration, session lifecycle/expiry/revocation,
+  designated-action MFA/step-up, and their accepted tests are complete.
+  Existing JWT verification is partial evidence only.
 
 #### SEC-PLAT-002 — Authorize every resource and action
 
@@ -199,6 +204,12 @@ not a claim the phase is complete.
   limits reject or shed excess work within the documented bounds while
   unrelated tenants and health checks remain responsive.
 - **Phase / status:** Phase 10; Not implemented.
+  **Release dependency:** Before Phase 7 commercial release, minimum
+  resource-consumption controls must be implemented and accepted. This
+  dependency does not reassign SEC-PLAT-010: the wider resource-governance,
+  general API limits, and scale-hardening scope remains owned by Phase 10.
+  The tenant-creation hard-disable is not a resource-consumption control and
+  does not satisfy this requirement.
 
 #### SEC-PLAT-011 — Govern enterprise identity lifecycle
 
@@ -248,19 +259,31 @@ not a claim the phase is complete.
 
 #### SEC-AGENT-003 — Apply least privilege to agent capabilities
 
-- **Requirement:** Represent each agent grant as explicit allowed actions,
-  resources, tenant, audience, and expiry. Deny unspecified actions and avoid
-  ambient or wildcard credentials for sensitive tools.
+- **Requirement:** Represent each agent grant as an authenticated,
+  server-issued capability bound to workload identity, issuer, tenant,
+  audience, explicit actions and resources, a validity window (not-before and
+  expiry), stable grant identifier, policy version, and revocation state.
+  Issuance/revocation are server-controlled; revocation freshness is explicit;
+  unknown or unspecified actions deny by default. Runtime authorization must
+  validate the exact action and resource at the actual execution boundary.
+  Invalid, stale, expired, or unavailable authorization fails closed.
 - **Rationale:** Limits consequences of prompt injection, compromise, or
   unexpected agent behavior.
 - **Priority / module / threats:** P0; Policy/permissions;
   TM-AGENT-001/002/004/007.
-- **Verification / acceptance:** Policy tests show an unlisted action, resource,
-  tenant, and expired grant are denied, while a precisely scoped grant allows
-  only its declared operation.
-- **Phase / status:** Phase 1; Not implemented (policy rules can scope
-  evaluation, but authenticated grants, audience/expiry, and tool enforcement
-  do not exist).
+- **Verification / acceptance:** Phase 1.7 verifies the grant foundation:
+  authenticated workload identity; issuer/tenant/audience binding; explicit
+  actions/resources; not-before/expiry; stable identifier; server-controlled
+  issuance/revocation; policy-version binding and revocation freshness; and
+  default deny for unknown actions. Phase 2 verifies genuine SDK/adapter/
+  gateway integration, exact action/resource authorization at the actual
+  execution boundary, fail-closed dependencies, and direct-bypass, replay,
+  TOCTOU, revocation, and dependency-failure tests. A grant schema alone does
+  not satisfy this requirement.
+- **Phase / status:** P0; Phase 1 grant foundation and Phase 2 runtime
+  enforcement (formally split by product-owner decision dated 2026-12-05);
+  both deliverables remain unimplemented. No agent execution capability may
+  be advertised or enabled until Phase 2 runtime-enforcement acceptance.
 
 #### SEC-AGENT-004 — Preserve provenance and instruction/data separation
 
@@ -622,10 +645,13 @@ not a claim the phase is complete.
 - **Verification / acceptance:** CI executes the authorization matrix and
   cross-tenant suite on every change; removing a required check causes a
   failing test.
-- **Phase / status:** Phase 1.4; Partially implemented for identity, membership,
-  policy persistence, and `/v1/me` (JWT, role, RLS, tenant, revocation-race,
-  and restricted-role PostgreSQL tests exist; provider/session lifecycle and
-  all protected API/resource paths do not).
+- **Phase / status:** Phase 1.4 and Phase 6 (both retained; product-owner
+  decision dated 2026-12-05). Phase 1.4 covers authentication, identity,
+  membership, authorization, and currently implemented protected APIs. Phase
+  6 covers future console/SaaS surfaces and their authorization/isolation
+  tests. Partially implemented: JWT, role, RLS, tenant, revocation-race, and
+  restricted-role PostgreSQL tests exist; provider/session lifecycle and all
+  protected API/resource paths do not. The full requirement is not satisfied.
 
 #### SEC-TEST-002 — Test policy semantics and bypasses
 
@@ -759,24 +785,32 @@ not a claim the phase is complete.
 | SEC-TEST  |      4 |      4 |     1 |     0 |      9 |
 | **Total** | **20** | **20** | **5** | **0** | **45** |
 
-| Roadmap phase                                        | Security requirements planned                                                       |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Phase 0 — Product & Engineering Foundation           | SEC-DATA-001 (data inventory/minimization baseline)                                 |
-| Phase 1 — Security Core & Policy Engine              | SEC-PLAT-004, SEC-PLAT-007, SEC-AGENT-003, SEC-DATA-003, SEC-TEST-002, SEC-TEST-004 |
-| Phase 2 — Developer Experience & Runtime Integration | SEC-PLAT-006, SEC-AGENT-001/002/004/005/006/007, SEC-OPS-005, SEC-TEST-003/007      |
-| Phase 3 — Agent Inventory, Evidence & Assessment     | SEC-PLAT-005, SEC-AGENT-008, SEC-DATA-006                                           |
-| Phase 4 — Audit, Monitoring & Approval Workflows     | SEC-AGENT-009, SEC-OPS-001                                                          |
-| Phase 5 — Attack Lab & Security Benchmark            | SEC-TEST-008                                                                        |
-| Phase 6 — Web Console & SaaS Control Plane           | SEC-PLAT-001/002/003, SEC-DATA-002/005/007, SEC-TEST-001/006                        |
-| Phase 7 — Commercial Developer Release               | SEC-PLAT-009, SEC-DATA-004, SEC-OPS-002/004/006, SEC-TEST-005                       |
-| Phase 8 — Team & Business Governance                 | SEC-PLAT-008                                                                        |
-| Phase 9 — Enterprise Capabilities                    | SEC-PLAT-011, SEC-DATA-008, SEC-TEST-009                                            |
-| Phase 10 — Production Hardening & Scale              | SEC-PLAT-010, SEC-OPS-003/007                                                       |
-| Phase 11 — Growth & Ecosystem Expansion              | SEC-AGENT-010                                                                       |
+| Roadmap phase                                        | Security requirements planned                                                                                               |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Phase 0 — Product & Engineering Foundation           | SEC-DATA-001 (data inventory/minimization baseline)                                                                         |
+| Phase 1 — Security Core & Policy Engine              | SEC-PLAT-004, SEC-PLAT-007, SEC-AGENT-003, SEC-DATA-003, SEC-TEST-001/002/004                                               |
+| Phase 2 — Developer Experience & Runtime Integration | SEC-PLAT-006, SEC-AGENT-001/002/004/005/006/007, SEC-OPS-005, SEC-TEST-003/007                                              |
+| Phase 3 — Agent Inventory, Evidence & Assessment     | SEC-PLAT-005, SEC-AGENT-008, SEC-DATA-006                                                                                   |
+| Phase 4 — Audit, Monitoring & Approval Workflows     | SEC-AGENT-009, SEC-OPS-001                                                                                                  |
+| Phase 5 — Attack Lab & Security Benchmark            | SEC-TEST-008                                                                                                                |
+| Phase 6 — Web Console & SaaS Control Plane           | SEC-PLAT-001/002/003, SEC-DATA-002/005/007, SEC-TEST-001/006                                                                |
+| Phase 7 — Commercial Developer Release               | SEC-PLAT-009, SEC-PLAT-010 minimum resource-consumption release dependency, SEC-DATA-004, SEC-OPS-002/004/006, SEC-TEST-005 |
+| Phase 8 — Team & Business Governance                 | SEC-PLAT-008                                                                                                                |
+| Phase 9 — Enterprise Capabilities                    | SEC-PLAT-011, SEC-DATA-008, SEC-TEST-009                                                                                    |
+| Phase 10 — Production Hardening & Scale              | SEC-PLAT-010, SEC-OPS-003/007                                                                                               |
+| Phase 11 — Growth & Ecosystem Expansion              | SEC-AGENT-010                                                                                                               |
 
 P0/P1 requirements have an explicit phase and verification method above.
 Dependencies may require foundational work before a phase target; the target
 does not authorize shipping a protected capability without its P0 gate.
+SEC-TEST-001 is intentionally mapped to both Phase 1 and Phase 6: its
+requirement-level phase assignment is Phase 1.4, while the existing Phase 6
+mapping is retained for later console and SaaS surfaces. Phase 1 verification
+does not satisfy the broader requirement for future protected surfaces.
+Product-owner decision dated 2026-12-05 confirms this dual mapping. SEC-PLAT-010
+remains assigned to Phase 10; the minimum resource-consumption controls
+accepted before Phase 7 commercial release are a formal dependency, not a
+change in ownership.
 
 ## Verification lifecycle
 

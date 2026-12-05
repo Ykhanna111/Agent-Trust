@@ -10,12 +10,17 @@ require implementation and recorded test evidence.
 
 **IN PROGRESS.** Phases 1.1–1.5 have accepted implementation foundations with
 the follow-ups and boundaries recorded below. Phase 1.6 is **IN PROGRESS**:
-Tasks 01–05 (the protected, tenant-scoped policy read surface) are accepted,
-while policy mutation APIs, durable API idempotency, complete tenant/membership
-verification, and tenant-creation abuse controls remain outstanding. Phase 1.7
-is **NOT STARTED**. Phase 1 completion requires the exit review and evidence in
-this plan; no subphase is production-ready merely because a later subphase
-depends on it.
+Tasks 01–05 (the protected, tenant-scoped policy read surface) are accepted.
+Task 06.2 remediation is reported complete; its independent final acceptance
+remains pending. Task 06.3 policy-create persistence is reported complete with
+real PostgreSQL evidence, pending independent acceptance. Tenant self-service
+creation is hard-disabled at the API boundary. Policy mutation routes,
+end-to-end idempotency, complete tenant/membership verification,
+tenant-creation admission controls, and their outstanding operational
+decisions remain outstanding. Phase 1.7 is **IN PROGRESS;
+ACCEPTANCE BLOCKED**. Phase 1 completion requires the exit review and evidence
+in this plan; no subphase is production-ready merely
+because a later subphase depends on it.
 
 ## Subphase inventory and dependency order
 
@@ -26,15 +31,15 @@ The required dependency chain is:
 Reuse accepted foundations at each step. This order does not waive known
 follow-ups or release gates in an earlier subphase.
 
-| Subphase | Official title                                             | Status                                                              |
-| -------- | ---------------------------------------------------------- | ------------------------------------------------------------------- |
-| 1.1      | Policy domain model and deterministic evaluation engine    | COMPLETE                                                            |
-| 1.2      | Policy lifecycle and trusted policy management             | DOMAIN FOUNDATION COMPLETE; production controls pending             |
-| 1.3      | PostgreSQL persistence adapter and transactional integrity | PERSISTENCE FOUNDATION COMPLETE; identity foundation added in 1.4   |
-| 1.4      | Trusted identity, tenant membership, and authorization     | IDENTITY FOUNDATION COMPLETE; provider and product controls pending |
-| 1.5      | Tenant onboarding and membership provisioning              | ONBOARDING FOUNDATION IMPLEMENTED; invitations and UI pending       |
-| 1.6      | Protected Policy API & Tenant Provisioning Guardrails      | IN PROGRESS; Tasks 01–05 accepted; remaining work pending           |
-| 1.7      | Security Core Integration Verification & Release Readiness | NOT STARTED                                                         |
+| Subphase | Official title                                             | Status                                                                                                                                                                                                                |
+| -------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.1      | Policy domain model and deterministic evaluation engine    | COMPLETE                                                                                                                                                                                                              |
+| 1.2      | Policy lifecycle and trusted policy management             | DOMAIN FOUNDATION COMPLETE; production controls pending                                                                                                                                                               |
+| 1.3      | PostgreSQL persistence adapter and transactional integrity | PERSISTENCE FOUNDATION COMPLETE; identity foundation added in 1.4                                                                                                                                                     |
+| 1.4      | Trusted identity, tenant membership, and authorization     | IDENTITY FOUNDATION COMPLETE; provider and product controls pending                                                                                                                                                   |
+| 1.5      | Tenant onboarding and membership provisioning              | ONBOARDING FOUNDATION IMPLEMENTED; invitations and UI pending                                                                                                                                                         |
+| 1.6      | Protected Policy API & Tenant Provisioning Guardrails      | IN PROGRESS; 01–05 accepted; 06.1 scope approved with detailed sign-offs pending; 06.2 helper audit accepted with follow-up; 06.3 persistence reported complete pending independent acceptance; 06.4–06.5 not started |
+| 1.7      | Security Core Integration Verification & Release Readiness | IN PROGRESS; ACCEPTANCE BLOCKED                                                                                                                                                                                       |
 
 ## Phase 1.1 — Policy domain model and deterministic evaluation engine
 
@@ -160,10 +165,11 @@ model.
 
 **Deliverables and acceptance evidence:**
 
-- Protected tenant creation, retrieval, membership roster, membership
-  creation, and membership update routes.
-- Initial owner and tenant are created atomically; tenant IDs are
-  server-generated.
+- Tenant retrieval, membership roster, membership creation, and membership
+  update routes are protected. The tenant-create repository transaction and
+  initial-owner assignment remain implemented, but public `POST /v1/tenants`
+  is hard-disabled pending an approved admission boundary.
+- Tenant IDs are server-generated by the repository transaction.
 - Fixed role rules, owner protection, no self-provisioning/self-role change,
   active/suspended/revoked transitions, expected revisions, cross-tenant
   denials, and mutation events are implemented.
@@ -174,11 +180,11 @@ model.
 
 **Known follow-ups:** Existing identities must have authenticated at least
 once; invitations, membership UI, custom roles, owner transfer, and production
-tenant administration are absent. Tenant creation currently permits any
-verified active identity and has no durable abuse limit. The onboarding
-architecture makes an abuse-control gate release-blocking before public
-self-service; an operational limiter and explicit trusted-proxy policy are
-not yet implemented.
+tenant administration are absent. The repository has an atomic tenant-create
+transaction, but the public `POST /v1/tenants` route is hard-disabled with
+`403 TENANT_CREATION_DISABLED` until approved, durable abuse controls are
+implemented. No admission authorizer, limiter, or trusted-proxy policy is
+implemented.
 
 ## Phase 1.6 — Protected Policy API & Tenant Provisioning Guardrails
 
@@ -187,6 +193,19 @@ summary queries and the protected collection, summary-detail, version-history,
 single-version, and lifecycle-event read APIs are implemented and covered by
 API, service, and restricted-role PostgreSQL integration tests. This does not
 complete Phase 1.6.
+
+| Task                                                                 | Status                                                           | Evidence / blocker                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 01 Tenant-scoped policy summary query and pagination                 | ACCEPTED                                                         | Existing protected summary listing and restricted-role PostgreSQL coverage.                                                                                                                                                                                                                                                                                                                    |
+| 02 Protected policy collection API                                   | ACCEPTED                                                         | Existing protected collection API and tests.                                                                                                                                                                                                                                                                                                                                                   |
+| 03 Protected policy detail API                                       | ACCEPTED                                                         | Existing tenant-scoped detail API and tests.                                                                                                                                                                                                                                                                                                                                                   |
+| 04 Version history and version detail APIs                           | ACCEPTED                                                         | Existing version-page and detail APIs and tests.                                                                                                                                                                                                                                                                                                                                               |
+| 05 Lifecycle event history API                                       | ACCEPTED                                                         | Existing tenant-scoped event history API and tests.                                                                                                                                                                                                                                                                                                                                            |
+| 06.1 Idempotency architecture and security decision review           | ARCHITECTURE REVIEW COMPLETE; DETAILED SIGN-OFFS PENDING         | Policy-create-only architecture approved by product owner on 2026-12-05 and recorded in [ADR-0006](../architecture/decisions/ADR-0006-durable-api-idempotency.md). Exact DB role grants, secret custody/rotation/backup, capacity and measured timeout remain under specialist review.                                                                                                         |
+| 06.2 Secure keys, strict JSON, canonicalization, and HMAC foundation | IMPLEMENTATION REPORTED COMPLETE; AUDIT ACCEPTED WITH FOLLOW-UP  | Independent audit accepted the helper implementation with follow-up. Actual HTTP duplicate-header extraction and production digest-verification use remain unverified until route integration; no policy mutation route is included.                                                                                                                                                           |
+| 06.3 PostgreSQL idempotency persistence                              | IMPLEMENTATION REPORTED COMPLETE; INDEPENDENT ACCEPTANCE PENDING | Policy-create-only migration `0008`, repository transaction operations, forced RLS, integrity constraints, and real PostgreSQL integration evidence are present (27 tests passed). Error-classification re-audit accepted with follow-up; formal task acceptance, production grants and detailed operational sign-offs remain pending; no HTTP create route or replay integration is included. |
+| 06.4 Transaction atomicity and concurrency                           | NOT STARTED                                                      | Depends on 06.3; implement only policy-create atomicity, current-authorization replay, configurable bounded wait and explicit in-progress conflict under accepted ADR-0006 scope.                                                                                                                                                                                                              |
+| 06.5 Integration tests and final acceptance                          | NOT STARTED                                                      | Depends on both 06.3 and 06.4; requires real PostgreSQL/concurrency evidence and independent acceptance.                                                                                                                                                                                                                                                                                       |
 
 **Design specifications and current implementation status:**
 [Protected Policy API v1](../architecture/policy-api-v1.md) defines the API
@@ -197,9 +216,12 @@ records a proposed fail-closed tenant-creation admission architecture;
 required product/security decisions remain open.
 [Durable API idempotency v1](../architecture/idempotency-v1.md) and
 [ADR-0006](../architecture/decisions/ADR-0006-durable-api-idempotency.md)
-propose operation-specific durable key records for policy and tenant
-creation; their approval, migration, implementation, and tests are outstanding.
-Task 06, durable policy API idempotency, remains unimplemented.
+record the approved policy-create-only architecture; tenant-create idempotency
+is deferred. Task 06.3 adds policy persistence only and has no HTTP route,
+end-to-end replay, or complete concurrency integration. Its implementation is
+reported complete pending independent acceptance. Task 06.2's HMAC boundary
+passed the required independent focused review, while full Task 06.2
+acceptance remains pending.
 
 **Objective:** Connect existing deterministic policy and lifecycle capabilities
 to the authenticated Fastify API, reusing verified identity, database-backed
@@ -287,18 +309,20 @@ boundaries; do not rebuild them.
      and limitations. State explicitly that API policy management is not
      runtime agent enforcement.
 
-### Abuse-control decision required before implementation
+### Approved tenant-creation boundary and unresolved implementation decisions
 
-No quota value or limiter mechanism is approved by this plan. Before
-implementing self-service enablement, document and decide:
+Product-owner decision dated 2026-12-05 accepts only the ADR-0005
+disabled-by-default architecture boundaries. No quota value or limiter
+mechanism is approved. Before implementing self-service admission or
+enablement, document and decide:
 
-**Current-state warning:** This is a future acceptance requirement, not an
-existing control. With authentication and persistence configured, current
-`POST /v1/tenants` permits an authenticated active internal identity to create
-a tenant and become its initial owner. No code-level self-service disable
-switch, admission guard, or durable quota exists. ADR-0005 is Proposed and
-does not disable or protect the endpoint. Public exposure remains blocked
-until an approved guard is implemented and verified.
+**Current-state warning:** `POST /v1/tenants` now authenticates and returns
+`403 TENANT_CREATION_DISABLED` for authenticated callers regardless of
+repository configuration. This hard-disabled route is not an admission guard;
+no authorizer or durable quota exists. The accepted ADR-0005 boundary does not
+approve enabling the endpoint. Do not expose or re-enable self-service until
+the admission policy and operational decisions are complete, implemented, and
+independently verified.
 
 - Whether the boundary is enforced at the application, trusted edge, or both,
   and how API configuration fails closed when the control is absent.
@@ -317,10 +341,12 @@ explicitly configured trusted-edge limit, or a layered combination. They
 have different consistency, deployment-coupling, spoofing, and failure-mode
 tradeoffs. Select no alternative by assumption. If the choice changes
 architecture or trust boundaries, record an ADR before implementation.
-ADR-0005 records a recommendation only; it does not approve a quota value,
-eligibility policy, or enablement configuration.
-Until the decision and fail-closed tests exist, public self-service tenant
-creation is not eligible for release.
+ADR-0005 records the approved disabled-by-default boundary, not a quota value,
+eligibility policy, or enablement configuration. Numeric quotas, historical
+usage reconciliation, administrator workflow, rollout cohort, operational
+ownership, and trusted proxy topology remain unresolved. Until their decisions
+and fail-closed tests exist, public self-service tenant creation is not
+eligible for release.
 
 ### Measurable acceptance criteria
 
@@ -363,16 +389,16 @@ the complete requirements are satisfied by this subphase.
 
 **Known follow-ups:** No live identity provider, MFA/session service,
 independent approval, comprehensive audit, runtime policy enforcement,
-production deployment, or general rate-limiting product is in scope. SEC-PLAT-010
-remains assigned to Phase 10 in the existing requirements baseline; the
-Phase 1.5 tenant-onboarding document separately makes an abuse-control gate a
-prerequisite to public self-service. This plan preserves both statements and
-requires the release boundary to be explicitly reconciled, not silently
-reassigned.
+production deployment, or general rate-limiting product is implemented here.
+SEC-PLAT-010 remains assigned to Phase 10. Its approved minimum
+resource-consumption controls are a prerequisite to Phase 7 commercial
+release; wider resource governance and scale hardening remain Phase 10 work.
+Separately, tenant self-service remains hard-disabled until ADR-0005 admission
+controls are resolved, implemented, and independently verified.
 
 ## Phase 1.7 — Security Core Integration Verification & Release Readiness
 
-**Status:** NOT STARTED.
+**Status:** IN PROGRESS; ACCEPTANCE BLOCKED.
 
 **Objective:** Verify Phase 1 as one PostgreSQL-backed security-management
 flow, establish requirements-to-test traceability, reconcile current
@@ -380,8 +406,10 @@ documentation/status, and perform a documented Phase 1 exit assessment.
 This is not runtime-enforcement certification or production-readiness
 approval.
 
-**Dependencies:** Phases 1.1–1.6. Phase 1.6’s API and abuse-boundary decisions
-must be implemented before their corresponding claims can pass.
+**Dependencies:** Phases 1.1–1.6. Phase 1.6’s API and approved fail-closed
+boundary must be implemented and independently audited before corresponding
+claims can pass. Product-owner-approved architecture decisions do not count
+as implementation evidence.
 
 ### Deliverables
 
@@ -397,6 +425,18 @@ must be implemented before their corresponding claims can pass.
   redaction; database outage/failure behavior; no client-controlled actor or
   privilege escalation; tenant creation abuse controls; and fail-closed
   security configuration.
+- The SEC-AGENT-003 Phase 1 grant foundation: authenticated workload identity;
+  issuer and tenant binding; audience restriction; explicit actions/resources;
+  not-before/expiry; stable grant ID; server-controlled issuance/revocation;
+  policy-version binding and revocation freshness; unknown actions denied.
+  This does not include execution-boundary enforcement.
+- Explicit confirmation that SEC-PLAT-001 remains a P0 production-exposure
+  gate until live IdP integration, session lifecycle/expiry/revocation,
+  designated-action MFA/step-up, and their tests are accepted.
+- Preserve SEC-TEST-001's approved dual mapping: Phase 1.4 for identity,
+  membership, authorization and current protected APIs; Phase 6 for future
+  console/SaaS surfaces and their authorization/isolation tests. The full
+  requirement remains incomplete.
 - A requirements-to-test evidence matrix using unchanged security requirement
   IDs, original priorities, phase assignments, and risk/threat references.
   Distinguish **implemented and tested**, **partial**, **not implemented**,
@@ -425,6 +465,13 @@ must be implemented before their corresponding claims can pass.
   database unavailability fail closed; event persistence failure cannot leave
   partial policy state. Abuse-control tests meet Phase 1.6’s documented
   deployment/configuration boundary.
+- SEC-AGENT-003 Phase 1 grant-foundation acceptance tests prove every binding,
+  time/revocation condition, version/freshness rule, and default-deny rule.
+  Phase 2 owns genuine SDK/adapter/gateway integration and exact
+  action/resource authorization at the actual execution boundary, including
+  direct-bypass, replay, TOCTOU, revocation and dependency-failure tests. No
+  Phase 1 evidence is runtime enforcement, and no agent execution capability
+  may be advertised or enabled before Phase 2 acceptance.
 - The traceability matrix includes all requirements listed in the existing
   Phase 1 mapping and all Phase 1.4/1.5 identity, authorization, and tenant
   isolation requirements; each row records current status and exact evidence
@@ -451,53 +498,76 @@ and assigned phases. The following table maps Phase 1 planning to that baseline
 without changing it. The “evidence status” column describes the checkpoint,
 not the future acceptance criteria.
 
-| Requirement   | Existing assignment / checkpoint                                   | Phase 1 relationship and required evidence                                                                                                                                                                                        | Threats / risks                                        |
-| ------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| SEC-PLAT-001  | Phase 1.4; partial                                                 | 1.4 verifies configured bearer access tokens and `/v1/me`; 1.6/1.7 must prove protected routes fail closed. Session lifecycle, MFA, and live provider remain gaps; do not claim full satisfaction.                                | TM-PLAT-001/002/010; R-002                             |
-| SEC-PLAT-002  | Phase 1.4; partial                                                 | 1.5 adds tenant/membership routes; 1.6/1.7 require a complete matrix for the protected policy and tenant APIs and all cross-resource/tenant denials.                                                                              | TM-PLAT-002/003/010; R-002/R-003                       |
-| SEC-PLAT-003  | Phase 1.4; partial                                                 | Verify scoped policy and membership persistence across tenants. Derived stores and production tenant isolation remain absent.                                                                                                     | TM-PLAT-003/007/008; R-003                             |
-| SEC-PLAT-004  | Phase 1; partial                                                   | 1.1–1.3 provide deterministic evaluation/lifecycle/persistence. 1.6 verifies API lifecycle authorization and immutable version semantics. Independent approval, cryptographic integrity, runtime cache invalidation remain unmet. | TM-PLAT-004, TM-AGENT-001/009/012; R-004               |
-| SEC-PLAT-007  | Phase 1; partial                                                   | 1.6/1.7 verify request schema, unknown-field, size-bound, semantic validation, and safe-error behavior on product routes.                                                                                                         | TM-PLAT-001/006/012; R-001                             |
-| SEC-AGENT-003 | Phase 1; not implemented as written                                | Policy rules scope evaluation, but authenticated agent grants, audience/expiry, and tool enforcement are absent and excluded. Record as unmet; do not expand Phase 1 scope silently.                                              | TM-AGENT-001/002/004/007; R-013/R-016/R-019            |
-| SEC-DATA-003  | Phase 1; partial                                                   | 1.6/1.7 test token/payload/error canaries on new routes and logs. Existing limited header redaction does not satisfy complete coverage.                                                                                           | TM-PLAT-006/007/008; R-006/R-007/R-008                 |
-| SEC-TEST-002  | Phase 1; partial                                                   | Existing engine/lifecycle evidence plus 1.7 integrated authorization, lifecycle and denial tests. AI-score independence and runtime bypass tests remain out of scope.                                                             | TM-PLAT-004, TM-AGENT-001/012; R-004/R-013/R-024       |
-| SEC-TEST-004  | Phase 1; not implemented for product inputs                        | 1.6/1.7 add malformed, unknown-field, boundary/oversize and relevant route-input tests. Fuzzing/SSRF for absent integrations remains deferred.                                                                                    | TM-PLAT-001/007/012, TM-AGENT-002/003/010; R-001/R-012 |
-| SEC-TEST-001  | Requirement text says Phase 1.4; phase mapping table lists Phase 6 | Preserve this internal assignment discrepancy. Phase 1.4–1.7 evidence should cover current identity, role, membership, policy and tenant routes, but provider/session and future surfaces remain gaps.                            | TM-PLAT-002/003/010; R-002/R-003                       |
-| SEC-OPS-001   | Phase 4; partial for lifecycle events                              | Phase 1 verifies lifecycle-event atomicity/attribution only. Comprehensive audit, integrity against privileged operators, and broad event coverage stay in Phase 4.                                                               | TM-PLAT-004/008/010, TM-AGENT-001/005; R-008/R-010     |
-| SEC-PLAT-010  | Phase 10; not implemented                                          | Not a Phase 1 platform rate-limiting deliverable. Phase 1.5 separately blocks public self-service without onboarding abuse controls; resolve that release boundary without changing the existing assignment.                      | TM-PLAT-001/011, TM-AGENT-011; R-001/R-011/R-023       |
+| Requirement   | Existing assignment / checkpoint                                            | Phase 1 relationship and required evidence                                                                                                                                                                                                                       | Threats / risks                                        |
+| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| SEC-PLAT-001  | Phase 1.4; partial                                                          | 1.4 verifies configured bearer access tokens and `/v1/me`; 1.6/1.7 must prove protected routes fail closed. Session lifecycle, MFA, and live provider remain gaps; do not claim full satisfaction.                                                               | TM-PLAT-001/002/010; R-002                             |
+| SEC-PLAT-002  | Phase 1.4; partial                                                          | 1.5 adds tenant/membership routes; 1.6/1.7 require a complete matrix for the protected policy and tenant APIs and all cross-resource/tenant denials.                                                                                                             | TM-PLAT-002/003/010; R-002/R-003                       |
+| SEC-PLAT-003  | Phase 1.4; partial                                                          | Verify scoped policy and membership persistence across tenants. Derived stores and production tenant isolation remain absent.                                                                                                                                    | TM-PLAT-003/007/008; R-003                             |
+| SEC-PLAT-004  | Phase 1; partial                                                            | 1.1–1.3 provide deterministic evaluation/lifecycle/persistence. 1.6 verifies API lifecycle authorization and immutable version semantics. Independent approval, cryptographic integrity, runtime cache invalidation remain unmet.                                | TM-PLAT-004, TM-AGENT-001/009/012; R-004               |
+| SEC-PLAT-007  | Phase 1; partial                                                            | 1.6/1.7 verify request schema, unknown-field, size-bound, semantic validation, and safe-error behavior on product routes.                                                                                                                                        | TM-PLAT-001/006/012; R-001                             |
+| SEC-AGENT-003 | P0; Phase 1 grant foundation / Phase 2 runtime enforcement (approved split) | Phase 1.7 must implement and test the authenticated grant foundation. Phase 2 must integrate actual execution-boundary enforcement and its bypass/replay/TOCTOU/revocation/dependency tests. The split was approved 2026-12-05; neither deliverable is complete. | TM-AGENT-001/002/004/007; R-013/R-016/R-019            |
+| SEC-DATA-003  | Phase 1; partial                                                            | 1.6/1.7 test token/payload/error canaries on new routes and logs. Existing limited header redaction does not satisfy complete coverage.                                                                                                                          | TM-PLAT-006/007/008; R-006/R-007/R-008                 |
+| SEC-TEST-002  | Phase 1; partial                                                            | Existing engine/lifecycle evidence plus 1.7 integrated authorization, lifecycle and denial tests. AI-score independence and runtime bypass tests remain out of scope.                                                                                            | TM-PLAT-004, TM-AGENT-001/012; R-004/R-013/R-024       |
+| SEC-TEST-004  | Phase 1; not implemented for product inputs                                 | 1.6/1.7 add malformed, unknown-field, boundary/oversize and relevant route-input tests. Fuzzing/SSRF for absent integrations remains deferred.                                                                                                                   | TM-PLAT-001/007/012, TM-AGENT-002/003/010; R-001/R-012 |
+| SEC-TEST-001  | Phase 1.4 and Phase 6 (both retained; approved)                             | Phase 1.4 covers authentication, identity, membership, authorization and current protected APIs; Phase 6 covers future console/SaaS surfaces and their authorization/isolation tests. Neither assignment claims full requirement satisfaction.                   | TM-PLAT-002/003/010; R-002/R-003                       |
+| SEC-OPS-001   | Phase 4; partial for lifecycle events                                       | Phase 1 verifies lifecycle-event atomicity/attribution only. Comprehensive audit, integrity against privileged operators, and broad event coverage stay in Phase 4.                                                                                              | TM-PLAT-004/008/010, TM-AGENT-001/005; R-008/R-010     |
+| SEC-PLAT-010  | Phase 10 owner; Phase 7 minimum-control release dependency                  | Tenant hard-disable does not satisfy the requirement. Minimum resource-consumption controls must be implemented and accepted before Phase 7 commercial release; broader resource governance and scale hardening remain in Phase 10.                              | TM-PLAT-001/011, TM-AGENT-011; R-001/R-011/R-023       |
 
-### Decisions and requirement conflicts for the exit reviewer
+### Approved dispositions and remaining requirements
 
-- **Tenant-creation limiter and proxy trust:** choose an abuse-control
-  mechanism, configuration owner, budget/rationale, failure behavior, and
-  deployment-specific proxy trust policy before self-service creation is
-  enabled. The alternatives and required evidence are defined in Phase 1.6.
-- **SEC-PLAT-010 assignment conflict:** the existing security-requirements
-  table assigns general API/resource limits to Phase 10, while the Phase 1.5
-  onboarding architecture makes an onboarding abuse boundary a release blocker
-  before public self-service. This plan preserves both; the product/security
-  owner must document which deployment surfaces are public and resolve the
-  gate without silently changing the requirement assignment.
-- **SEC-AGENT-003 scope conflict:** the existing requirement is assigned to
-  Phase 1 and calls for authenticated, scoped agent grants, audience/expiry,
-  and related enforcement. Those capabilities are explicitly outside this
-  Phase 1 plan. Record it unmet; an authorized requirements owner must decide
-  whether Phase 1 may exit with this P0 requirement open or approve a formal
-  change. Do not imply it is satisfied by policy selectors.
-- **SEC-PLAT-001 release gate:** Phase 1 identity foundations use configured
-  bearer-token verification, but no provider is activated and session
-  lifecycle/MFA are absent. The requirement's full P0 acceptance is not met.
-  The reviewer must keep account-scoped exposure gated until its required
-  controls are available or record an approved disposition; this plan does
-  not waive it.
-- **SEC-TEST-001 phase mapping discrepancy:** the requirement text says Phase
-  1.4, but the phase-mapping table lists it under Phase 6. Preserve both
-  recorded statements until the requirements owner resolves the mapping.
+Product-owner decisions dated 2026-12-05 are recorded here and in the security
+requirements:
+
+- **SEC-AGENT-003:** P0 remains. Phase 1.7 owns the authenticated grant
+  foundation and its acceptance tests; Phase 2 owns actual runtime execution
+  enforcement and bypass/replay/TOCTOU/revocation/dependency tests. The Phase 1
+  foundation is not yet implemented. No agent execution capability may be
+  advertised or enabled before Phase 2 acceptance.
+- **SEC-PLAT-001:** All P0 controls remain required. Account-scoped production
+  API exposure stays blocked until live IdP integration, session
+  lifecycle/expiry/revocation, designated-action MFA/step-up, and tests are
+  accepted. Existing JWT verification is partial evidence only.
+- **SEC-PLAT-010:** Ownership remains Phase 10. Minimum resource-consumption
+  controls are a prerequisite to Phase 7 commercial release; broader
+  resource-governance and scale-hardening work remains in Phase 10. Tenant
+  hard-disable is not satisfaction.
+- **SEC-TEST-001:** The approved dual mapping is Phase 1.4 for identity,
+  membership, authorization and current protected APIs, and Phase 6 for future
+  console/SaaS surfaces and their authorization/isolation tests. Full
+  requirement acceptance remains outstanding.
+- **ADR-0005:** Only the disabled-by-default architecture is accepted.
+  Numeric quota values, historical usage reconciliation, administrator
+  workflow, operational ownership, rollout cohort, and trusted proxy topology
+  remain unresolved; tenant self-service remains hard-disabled.
+- **ADR-0006:** Policy-create-only idempotency architecture is accepted.
+  Task 06.3 persistence implementation is reported complete, pending
+  independent acceptance. Task 06.4/06.5 and detailed database/security/
+  operations sign-offs remain outstanding; tenant-create idempotency is
+  excluded from the initial scope.
 
 Risk references use the current [risk register](../security/security-risk-register.md);
 threat references use the current [threat model](../security/threat-model.md).
 The Phase 1.7 evidence matrix must expand this planning map into individual
 acceptance claims with direct source and executed-test references.
+
+### P0 evidence checkpoint (not a Phase 1 acceptance)
+
+This checkpoint records current implementation and tests actually executed.
+Partial or unmet status is not acceptance; Phase 1 release gates remain open.
+
+| Requirement   | Control / implementation                                                                                                                                                                         | Executed tests and evidence                                                                                                                                                                                                                | Disposition / remaining gap                                                                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEC-PLAT-001  | Configured JWT verification and verified-principal API boundary: `packages/identity/src/jwt.ts`, `packages/identity/src/service.ts`, `apps/api/src/app.ts`.                                      | Identity JWT tests for signature/claim rejection and JWKS failures; service tests for invalid headers and unavailable persistence; API test “uses generic errors for invalid tokens and unavailable identity services”; full suite passed. | PARTIAL. No live identity provider configuration, session lifecycle/revocation service, or MFA/step-up evidence; external provider/product approval remains needed.             |
+| SEC-PLAT-002  | Fixed role permissions and current database membership checks: `packages/identity/src/permissions.ts`, policy authorization and tenant repositories.                                             | Permission vocabulary test; protected API denials; PostgreSQL “enforces database-backed roles and rejects a caller-selected foreign tenant”; full and PostgreSQL suites passed.                                                            | PARTIAL. Full role/action coverage for every mutation is unavailable because policy mutation routes are not integrated.                                                         |
+| SEC-PLAT-003  | Tenant-scoped queries, forced RLS and restricted app role: migrations `packages/policy-postgres/migrations/0001_policy_store.sql`–`0008_policy_create_idempotency.sql`; PostgreSQL repositories. | PostgreSQL tests cover existing RLS surfaces, policy-idempotency RLS isolation, restricted-role grants, and transaction-context reset; 27 integration tests passed.                                                                        | PARTIAL. Production role grants and inheritance still require database/platform review; test-role coverage is not production-grant approval.                                    |
+| SEC-PLAT-004  | Deterministic evaluator and lifecycle invariants: `packages/policy-engine/src/evaluate.ts`, `packages/policy-management/src/service.ts`.                                                         | Policy evaluator suite; lifecycle tests for competing publication and event-failure rollback; PostgreSQL history/atomicity tests; full and integration suites passed.                                                                      | PARTIAL. No runtime enforcement, independent approval, cryptographic content integrity, or runtime cache invalidation.                                                          |
+| SEC-PLAT-007  | Strict schemas, duplicate-aware parser, validated-command canonicalizer, bounded body: `apps/api/src/request-json.ts`, `apps/api/src/request-canonicalization.ts`, `apps/api/src/app.ts`.        | Request JSON duplicate/syntax/unknown-field/runtime-value tests; API 1 MiB boundary test; full suite passed.                                                                                                                               | PARTIAL. Policy-create mutation does not consume this pipeline; broader product input surfaces remain unimplemented.                                                            |
+| SEC-AGENT-003 | No authenticated agent grant model or tool-execution enforcement exists. Policy selectors are not grants.                                                                                        | No grant/enforcement acceptance test exists; evaluator tests only exercise deterministic policy matching.                                                                                                                                  | P0 scope split approved 2026-12-05. Phase 1 grant foundation and Phase 2 execution enforcement are both unimplemented; no agent execution capability before Phase 2 acceptance. |
+| SEC-DATA-003  | Generic API errors and limited sensitive-header redaction: `apps/api/src/app.ts`, server logging configuration.                                                                                  | API tests cover generic failures and selected response canaries; full suite passed.                                                                                                                                                        | PARTIAL / UNVERIFIED. No complete log-canary audit across all routes, services and database failures was run.                                                                   |
+| SEC-TEST-001  | Identity, role, tenant and current protected API tests across `packages/identity`, `packages/policy-postgres/integration`, and `apps/api`.                                                       | JWT, role-permission, restricted-role RLS, real `/v1/me`, cross-tenant policy/API tests; full suite with PostgreSQL configured: 143 passed/no skips; PostgreSQL integration suite: 27 passed.                                              | PARTIAL. Approved Phase 1.4/Phase 6 dual mapping is retained; provider/session lifecycle and future-surface matrix remain absent.                                               |
+| SEC-TEST-002  | Policy semantics and lifecycle tests: `packages/policy-engine/src/evaluate.test.ts`, `packages/policy-management/src/service.test.ts`.                                                           | Determinism/order, deny-overrides, approval, role-denial, lifecycle atomicity and concurrent-publication tests; full and PostgreSQL suites passed.                                                                                         | PARTIAL. No runtime execution-bypass test is possible before Phase 2 enforcement exists.                                                                                        |
+| SEC-TEST-004  | Strict parser and request/schema boundary tests: `apps/api/src/request-json.test.ts`, `apps/api/src/validation.test.ts`.                                                                         | Duplicate keys, malformed/trailing JSON, unsafe numbers, unknown fields, unsupported runtime values, and size boundaries; full suite passed.                                                                                               | PARTIAL. No fuzzing campaign or absent-integration SSRF testing is claimed.                                                                                                     |
+| SEC-PLAT-010  | Public tenant self-service route is hard-disabled in `apps/api/src/app.ts`; no general rate/work budget is implemented.                                                                          | API tests “keeps tenant creation disabled…” and “does not let authenticated requests bypass…”; full suite passed.                                                                                                                          | Route disable is not satisfaction. SEC-PLAT-010 remains owned by Phase 10, with minimum resource controls required before Phase 7 commercial release.                           |
 
 ## Phase 1 non-goals and deferred work
 
@@ -540,8 +610,11 @@ The exit reviewer records evidence links and pass/fail for each item:
    owner protections, have API and applicable PostgreSQL evidence.
 6. Tenant isolation and authorization evidence covers the scoped Phase 1 data
    paths and restricted database role.
-7. Tenant-creation controls are explicit, fail closed, tested, and do not
-   trust unconfigured forwarded headers.
+7. Tenant creation remains hard-disabled and tested. The approved ADR-0005
+   boundary is recorded; do not treat it as an implemented admission system.
+   Any future enablement requires resolved eligibility, quotas, recovery,
+   operations, rollout, and proxy-trust decisions, implementation, and
+   independent verification.
 8. The integrated PostgreSQL-backed success and denied flows verify state,
    authorization, and transactional events.
 9. Documentation and requirements-to-test evidence reflect actual
@@ -549,6 +622,35 @@ The exit reviewer records evidence links and pass/fail for each item:
 10. Limitations and later-phase work are explicit; no runtime enforcement,
     provider activation, MFA, comprehensive audit, or production-readiness
     claim is made without evidence.
+11. Implement and test the SEC-AGENT-003 Phase 1 grant foundation: authenticated
+    workload identity; issuer/tenant/audience binding; explicit actions and
+    resources; not-before/expiry; stable grant identifier; server-controlled
+    issuance and revocation; policy-version binding and revocation freshness;
+    unknown/unspecified actions denied. A grant schema alone is insufficient.
+12. Record the approved SEC-AGENT-003 Phase 2 dependency: actual SDK/adapter/
+    gateway integration and exact authorization at the execution boundary,
+    fail-closed invalid/stale/expired/unavailable handling, and direct-bypass,
+    replay, TOCTOU, revocation, and dependency-failure tests. Preserve P0
+    priority; no agent execution capability is advertised or enabled before
+    Phase 2 acceptance.
+13. Preserve SEC-PLAT-001 as a P0 production-exposure gate. Do not expose
+    account-scoped production APIs until live identity-provider integration,
+    session lifecycle/expiry/revocation, designated-action MFA/step-up, and
+    their tests are accepted. Existing JWT verification is partial evidence.
+14. Preserve the approved SEC-TEST-001 dual mapping: Phase 1.4 for
+    authentication, identity, membership, authorization and current protected
+    APIs; Phase 6 for future console/SaaS surfaces and their
+    authorization/isolation tests. Do not mark the full requirement satisfied.
+15. Keep SEC-PLAT-010 assigned to Phase 10 and record that minimum
+    resource-consumption controls are required before Phase 7 commercial
+    release. Tenant-creation hard-disable satisfies neither this requirement
+    nor its Phase 7 dependency.
+16. Keep ADR-0006 implementation status distinct from its approved
+    policy-create-only architecture. Task 06.3 persistence is reported
+    complete pending independent acceptance; Tasks 06.4–06.5 remain not
+    started. Complete database/platform review of exact grants and
+    security/operations review of custody, rotation, backup and capacity.
+    Tenant-create idempotency remains excluded from the initial scope.
 
 An unmet release/security gate must remain visible and be dispositioned by an
 authorized owner; this checklist is not permission to waive it.
