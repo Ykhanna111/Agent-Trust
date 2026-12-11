@@ -1585,6 +1585,292 @@ integrationSuite("PostgreSQL policy repository", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("maps only the intended named policy unique constraints", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    const expectMappedConflict = async (operation: Promise<unknown>) => {
+      const error = await operation.then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(PolicyRepositoryConflict);
+      expect(error).toMatchObject({
+        name: "PolicyRepositoryConflict",
+        code: "CONFLICT",
+        message: "Policy repository concurrency conflict.",
+      });
+      expect(error).not.toHaveProperty("constraint");
+      expect(error).not.toHaveProperty("detail");
+    };
+    const expectConstraint = async (
+      operation: Promise<unknown>,
+      constraint: string,
+    ) => {
+      const error = await operation.then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(error).toMatchObject({ code: "23505", constraint });
+    };
+
+    const duplicatePolicyId = `policy-${randomUUID()}`;
+    await newService(repository!, duplicatePolicyId).createPolicy(
+      actor(tenantId),
+      policyInput(),
+    );
+    await expectConstraint(
+      migrationPool!.query(
+        `INSERT INTO policies
+           (tenant_id, policy_id, aggregate_revision, created_by, created_at, updated_at)
+         SELECT tenant_id, policy_id, aggregate_revision, created_by, created_at, updated_at
+         FROM policies WHERE tenant_id = $1 AND policy_id = $2`,
+        [tenantId, duplicatePolicyId],
+      ),
+      "policies_pkey",
+    );
+    await expectMappedConflict(
+      newService(repository!, duplicatePolicyId).createPolicy(
+        actor(tenantId),
+        policyInput(),
+      ),
+    );
+
+    const duplicateEventId = `event-${randomUUID()}`;
+    const firstEventPolicyId = `policy-${randomUUID()}`;
+    await newService(
+      repository!,
+      firstEventPolicyId,
+      () => duplicateEventId,
+    ).createPolicy(actor(tenantId), policyInput());
+    await expectConstraint(
+      migrationPool!.query(
+        `INSERT INTO policy_lifecycle_events
+           (event_id, tenant_id, policy_id, version_number, actor_id, action,
+            event_timestamp, outcome, revision, aggregate_revision,
+            related_version_number, reason_code)
+         SELECT event_id, tenant_id, policy_id, version_number, actor_id, action,
+                event_timestamp, outcome, revision, aggregate_revision,
+                related_version_number, reason_code
+         FROM policy_lifecycle_events WHERE event_id = $1`,
+        [duplicateEventId],
+      ),
+      "policy_lifecycle_events_pkey",
+    );
+    await expectMappedConflict(
+      newService(
+        repository!,
+        `policy-${randomUUID()}`,
+        () => duplicateEventId,
+      ).createPolicy(actor(tenantId), policyInput()),
+    );
+
+    const versionPolicyId = `policy-${randomUUID()}`;
+    const versionSuffix = randomUUID().replaceAll("-", "");
+    const versionSeedFunction = `task063_seed_version_${versionSuffix}`;
+    const versionSeedTrigger = `task063_seed_version_${versionSuffix}`;
+    try {
+      await migrationPool!.query(`
+        CREATE FUNCTION ${versionSeedFunction}() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+        DECLARE actual_constraint text;
+        BEGIN
+          IF pg_trigger_depth() = 1
+            AND NEW.tenant_id = '${tenantId}'
+            AND NEW.policy_id = '${versionPolicyId}' THEN
+            INSERT INTO public.policy_versions (
+              tenant_id, policy_id, version_number, definition, lifecycle_state,
+              revision, created_by, last_modified_by, created_at, last_modified_at,
+              published_at, superseded_at, disabled_at, publication_reason,
+              disable_reason, previous_active_version, superseded_by_version,
+              derived_from_version
+            ) VALUES (
+              NEW.tenant_id, NEW.policy_id, NEW.version_number, NEW.definition,
+              NEW.lifecycle_state, NEW.revision, NEW.created_by, NEW.last_modified_by,
+              NEW.created_at, NEW.last_modified_at, NEW.published_at, NEW.superseded_at,
+              NEW.disabled_at, NEW.publication_reason, NEW.disable_reason,
+              NEW.previous_active_version, NEW.superseded_by_version,
+              NEW.derived_from_version
+            );
+            BEGIN
+              INSERT INTO public.policy_versions (
+                tenant_id, policy_id, version_number, definition, lifecycle_state,
+                revision, created_by, last_modified_by, created_at, last_modified_at,
+                published_at, superseded_at, disabled_at, publication_reason,
+                disable_reason, previous_active_version, superseded_by_version,
+                derived_from_version
+              ) VALUES (
+                NEW.tenant_id, NEW.policy_id, NEW.version_number, NEW.definition,
+                NEW.lifecycle_state, NEW.revision, NEW.created_by, NEW.last_modified_by,
+                NEW.created_at, NEW.last_modified_at, NEW.published_at, NEW.superseded_at,
+                NEW.disabled_at, NEW.publication_reason, NEW.disable_reason,
+                NEW.previous_active_version, NEW.superseded_by_version,
+                NEW.derived_from_version
+              );
+            EXCEPTION WHEN unique_violation THEN
+              GET STACKED DIAGNOSTICS actual_constraint = CONSTRAINT_NAME;
+              IF actual_constraint <> 'policy_versions_pkey' THEN
+                RAISE EXCEPTION 'unexpected policy version constraint'
+                  USING ERRCODE = 'P0001';
+              END IF;
+              RAISE;
+            END;
+          END IF;
+          RETURN NEW;
+        END
+        $$
+      `);
+      await migrationPool!.query(
+        `CREATE TRIGGER ${versionSeedTrigger} BEFORE INSERT ON policy_versions
+         FOR EACH ROW EXECUTE FUNCTION ${versionSeedFunction}()`,
+      );
+      await migrationPool!.query(
+        "ALTER TABLE policy_versions DISABLE TRIGGER policy_versions_guard",
+      );
+      await expectMappedConflict(
+        newService(repository!, versionPolicyId).createPolicy(
+          actor(tenantId),
+          policyInput(),
+        ),
+      );
+    } finally {
+      await migrationPool!.query(
+        "ALTER TABLE policy_versions ENABLE TRIGGER policy_versions_guard",
+      );
+      await migrationPool!.query(
+        `DROP TRIGGER IF EXISTS ${versionSeedTrigger} ON policy_versions`,
+      );
+      await migrationPool!.query(
+        `DROP FUNCTION IF EXISTS ${versionSeedFunction}()`,
+      );
+    }
+
+    const activePolicyId = `policy-${randomUUID()}`;
+    const activeSuffix = randomUUID().replaceAll("-", "");
+    const activeIndexFunction = `task063_active_index_${activeSuffix}`;
+    const activeIndexTrigger = `task063_active_index_${activeSuffix}`;
+    try {
+      await migrationPool!.query(`
+        CREATE FUNCTION ${activeIndexFunction}() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+        DECLARE actual_constraint text;
+        BEGIN
+          IF NEW.tenant_id = '${tenantId}'
+            AND NEW.policy_id = '${activePolicyId}'
+            AND NEW.version_number = 1 THEN
+            INSERT INTO public.policy_versions (
+              tenant_id, policy_id, version_number, definition, lifecycle_state,
+              revision, created_by, last_modified_by, created_at, last_modified_at,
+              derived_from_version
+            ) VALUES (
+              NEW.tenant_id, NEW.policy_id, 2,
+              jsonb_set(NEW.definition, '{policyVersion}', to_jsonb('2'::text)),
+              'draft', 1, NEW.created_by, NEW.last_modified_by,
+              NEW.created_at, NEW.last_modified_at, 1
+            );
+            UPDATE public.policy_versions
+            SET lifecycle_state = 'active',
+                revision = revision + 1,
+                published_at = clock_timestamp()
+            WHERE tenant_id = NEW.tenant_id AND policy_id = NEW.policy_id
+              AND version_number = 1;
+            BEGIN
+              UPDATE public.policy_versions
+              SET lifecycle_state = 'active',
+                  revision = revision + 1,
+                  published_at = clock_timestamp()
+              WHERE tenant_id = NEW.tenant_id AND policy_id = NEW.policy_id
+                AND version_number = 2;
+            EXCEPTION WHEN unique_violation THEN
+              GET STACKED DIAGNOSTICS actual_constraint = CONSTRAINT_NAME;
+              IF actual_constraint <> 'policy_versions_one_active_per_policy' THEN
+                RAISE EXCEPTION 'unexpected active version constraint'
+                  USING ERRCODE = 'P0001';
+              END IF;
+              RAISE;
+            END;
+          END IF;
+          RETURN NEW;
+        END
+        $$
+      `);
+      await migrationPool!.query(
+        `CREATE TRIGGER ${activeIndexTrigger} AFTER INSERT ON policy_versions
+         FOR EACH ROW EXECUTE FUNCTION ${activeIndexFunction}()`,
+      );
+      await expectMappedConflict(
+        newService(repository!, activePolicyId).createPolicy(
+          actor(tenantId),
+          policyInput(),
+        ),
+      );
+    } finally {
+      await migrationPool!.query(
+        `DROP TRIGGER IF EXISTS ${activeIndexTrigger} ON policy_versions`,
+      );
+      await migrationPool!.query(
+        `DROP FUNCTION IF EXISTS ${activeIndexFunction}()`,
+      );
+    }
+
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task063-targeted-conflict",
+      keys: [
+        {
+          id: "task063-targeted-conflict",
+          secret: Buffer.alloc(32, 91).toString("base64url"),
+        },
+      ],
+    });
+    const keyFingerprint = fingerprintIdempotencyKey(
+      `task063-targeted-${randomUUID()}`,
+    );
+    const digest = keyRing.generateDigest(
+      JSON.stringify(policyInput()),
+      "policy.create.v1",
+    );
+    await repository!.transact(async (transaction) => {
+      await transaction.getActiveMembershipForAuthorization(
+        principal.identityId,
+        tenantId,
+      );
+      const reservation = {
+        keyFingerprint,
+        requestDigest: digest.digest,
+        hmacKeyId: digest.keyId,
+      };
+      expect(
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          reservation,
+          1_000,
+        ),
+      ).toEqual({ status: "RESERVED" });
+      expect(
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          reservation,
+          1_000,
+        ),
+      ).toEqual({ status: "EXISTS" });
+      await transaction.completePolicyCreateIdempotencyReservation({
+        keyFingerprint,
+        policyId: duplicatePolicyId,
+        policyVersion: 1,
+      });
+    });
+  });
+
   it("creates, replays, and serializes concurrent policy creates in PostgreSQL", async () => {
     const tenantId = `tenant-${randomUUID()}`;
     const principal =
@@ -2059,6 +2345,201 @@ integrationSuite("PostgreSQL policy repository", () => {
       await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
     }
   });
+
+  it("rolls back a repository transaction after PostgreSQL statement_timeout", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerFunction = `task063_statement_timeout_${suffix}`;
+    const triggerName = `task063_statement_timeout_${suffix}`;
+    let timeoutRepository:
+      ReturnType<typeof createPolicyPostgresRepository> | undefined;
+    try {
+      await migrationPool!.query(`
+        CREATE FUNCTION ${triggerFunction}() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+        BEGIN
+          IF NEW.tenant_id = '${tenantId}' THEN
+            PERFORM pg_sleep(3);
+          END IF;
+          RETURN NEW;
+        END
+        $$
+      `);
+      await migrationPool!.query(
+        `CREATE TRIGGER ${triggerName} BEFORE INSERT ON policies
+         FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+      );
+
+      const timeoutUrl = new URL(databaseUrl!);
+      timeoutUrl.searchParams.set("options", "-c statement_timeout=1000ms");
+      timeoutRepository = createPolicyPostgresRepository({
+        connectionString: timeoutUrl.toString(),
+        maxConnections: 1,
+      });
+      const keyRing = createHmacKeyRing({
+        currentKeyId: "task063-statement-timeout",
+        keys: [
+          {
+            id: "task063-statement-timeout",
+            secret: Buffer.alloc(32, 92).toString("base64url"),
+          },
+        ],
+      });
+      const app = policyCreateApiApp(
+        principal,
+        newMembershipService(timeoutRepository),
+        keyRing,
+      );
+      openApiApps.push(app);
+      const key = `task063-timeout-${randomUUID()}`;
+      const payload = JSON.stringify(policyInput("Statement timeout rollback"));
+      const send = () =>
+        app.inject({
+          method: "POST",
+          url: `/v1/tenants/${tenantId}/policies`,
+          headers: {
+            authorization: "Bearer integration-token",
+            "content-type": "application/json",
+            "idempotency-key": key,
+          },
+          payload,
+        });
+
+      const timedOut = await send();
+      expect(timedOut.statusCode).toBe(503);
+      expect(timedOut.json().error).toEqual({
+        code: "SERVICE_UNAVAILABLE",
+        message: "Policy service is unavailable.",
+      });
+      expect(timedOut.body).not.toContain("statement_timeout");
+      expect(timedOut.body).not.toContain(tenantId);
+
+      const persisted = await migrationPool!.query<{
+        policies: string;
+        versions: string;
+        events: string;
+        reservations: string;
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+           (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+           (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+           (SELECT count(*)::text FROM policy_create_idempotency
+            WHERE tenant_id = $1 AND identity_id = $2) AS reservations`,
+        [tenantId, principal.identityId],
+      );
+      expect(persisted.rows[0]).toEqual({
+        policies: "0",
+        versions: "0",
+        events: "0",
+        reservations: "0",
+      });
+
+      await migrationPool!.query(`DROP TRIGGER ${triggerName} ON policies`);
+      await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+      const retry = await send();
+      expect(retry.statusCode).toBe(201);
+      const completed = await migrationPool!.query<{ state: string }>(
+        `SELECT state FROM policy_create_idempotency
+         WHERE tenant_id = $1 AND identity_id = $2`,
+        [tenantId, principal.identityId],
+      );
+      expect(completed.rows).toEqual([{ state: "COMPLETED" }]);
+    } finally {
+      await migrationPool!.query(
+        `DROP TRIGGER IF EXISTS ${triggerName} ON policies`,
+      );
+      await migrationPool!.query(
+        `DROP FUNCTION IF EXISTS ${triggerFunction}()`,
+      );
+      await timeoutRepository?.close();
+    }
+  }, 15_000);
+
+  it("observes a PostgreSQL-generated serialization failure across synchronized sessions", async () => {
+    const tableName = `task063_serializable_${randomUUID().replaceAll("-", "")}`;
+    const first = new Client({ connectionString: migrationUrl! });
+    const second = new Client({ connectionString: migrationUrl! });
+    let releaseReadBarrier!: () => void;
+    const readBarrier = new Promise<void>((resolve) => {
+      releaseReadBarrier = resolve;
+    });
+    let readers = 0;
+    const signalRead = () => {
+      readers += 1;
+      if (readers === 2) {
+        releaseReadBarrier();
+      }
+    };
+    const runWriteSkew = async (client: Client, rowId: number) => {
+      await client.query("BEGIN");
+      try {
+        await client.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+        await client.query("SET LOCAL statement_timeout = '5s'");
+        const observed = await client.query<{ remaining: string }>(
+          `SELECT count(*)::text AS remaining
+           FROM public.${tableName} WHERE enabled`,
+        );
+        expect(observed.rows[0]?.remaining).toBe("2");
+        signalRead();
+        await readBarrier;
+        await client.query(
+          `UPDATE public.${tableName} SET enabled = false WHERE id = $1`,
+          [rowId],
+        );
+        await client.query("COMMIT");
+        return undefined;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        return error;
+      }
+    };
+
+    try {
+      await migrationPool!.query(`
+        CREATE TABLE public.${tableName} (
+          id integer PRIMARY KEY,
+          enabled boolean NOT NULL
+        )
+      `);
+      await migrationPool!.query(
+        `INSERT INTO public.${tableName} (id, enabled) VALUES (1, true), (2, true)`,
+      );
+      await Promise.all([first.connect(), second.connect()]);
+      const outcomes = await Promise.all([
+        runWriteSkew(first, 1),
+        runWriteSkew(second, 2),
+      ]);
+      const failures = outcomes.filter((outcome) => outcome !== undefined);
+      expect(outcomes.filter((outcome) => outcome === undefined)).toHaveLength(
+        1,
+      );
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({ code: "40001" });
+      const enabled = await migrationPool!.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM public.${tableName} WHERE enabled`,
+      );
+      expect(enabled.rows[0]?.count).toBe("1");
+    } finally {
+      await Promise.allSettled([first.end(), second.end()]);
+      await migrationPool!.query(`DROP TABLE IF EXISTS public.${tableName}`);
+    }
+  }, 15_000);
 
   it("does not classify trigger-raised SQLSTATE 55P03 as a timeout", async () => {
     const tenantId = `tenant-${randomUUID()}`;
@@ -2756,9 +3237,21 @@ integrationSuite("PostgreSQL policy repository", () => {
     try {
       const uniqueActor = { actorId: uniqueActorId, tenantId };
       await newService(repository!).createPolicy(uniqueActor, policyInput());
-      await expect(
-        newService(repository!).createPolicy(uniqueActor, policyInput()),
-      ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+      const unrelatedUniqueError = await newService(repository!)
+        .createPolicy(uniqueActor, policyInput())
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(unrelatedUniqueError).toBeInstanceOf(PolicyPostgresUnavailable);
+      expect(unrelatedUniqueError).toMatchObject({
+        name: "PolicyPostgresUnavailable",
+        code: "PERSISTENCE_UNAVAILABLE",
+        message: "Policy persistence is unavailable.",
+      });
+      expect(unrelatedUniqueError).not.toHaveProperty("constraint");
+      expect(unrelatedUniqueError).not.toHaveProperty("detail");
+      expect(unrelatedUniqueError).not.toHaveProperty("table");
     } finally {
       await migrationPool!.query(
         `DROP INDEX IF EXISTS "${unrelatedIndexName}"`,
@@ -2836,11 +3329,23 @@ integrationSuite("PostgreSQL policy repository", () => {
         code: "55P03",
       }),
     ]) {
-      await expect(
-        repository!.transact(async () => {
+      const sanitizedError = await repository!
+        .transact(async () => {
           throw postgresShapedError;
-        }),
-      ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(sanitizedError).toBeInstanceOf(PolicyPostgresUnavailable);
+      expect(sanitizedError).toMatchObject({
+        name: "PolicyPostgresUnavailable",
+        code: "PERSISTENCE_UNAVAILABLE",
+        message: "Policy persistence is unavailable.",
+      });
+      expect(sanitizedError).not.toHaveProperty("constraint");
+      expect(sanitizedError).not.toHaveProperty("detail");
+      expect(sanitizedError).not.toHaveProperty("table");
     }
 
     await expect(
