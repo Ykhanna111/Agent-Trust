@@ -7,6 +7,7 @@ import {
   DuplicateJsonPropertyError,
   InvalidPolicyJsonError,
   parsePolicyCreateJson,
+  parsePolicyCreateJsonBytes,
   RequestBodyTooLargeError,
 } from "./request-json.js";
 import { canonicalizePolicyCreateCommand } from "./request-canonicalization.js";
@@ -119,6 +120,12 @@ describe("strict policy-create JSON parsing", () => {
     const oversized = " ".repeat(API_REQUEST_BODY_LIMIT_BYTES + 1);
     expect(() => parsePolicyCreateJson(oversized)).toThrow(
       RequestBodyTooLargeError,
+    );
+  });
+
+  it("rejects malformed UTF-8 bytes before decoding can replace them", () => {
+    expect(() => parsePolicyCreateJsonBytes(Buffer.from([0xff]))).toThrow(
+      InvalidPolicyJsonError,
     );
   });
 });

@@ -245,3 +245,18 @@ export function parsePolicyCreateJson(rawUtf8Json: string): PolicyActionInput {
   }
   return validated.data;
 }
+
+export function parsePolicyCreateJsonBytes(
+  rawUtf8Json: Uint8Array,
+): PolicyActionInput {
+  if (rawUtf8Json.byteLength > API_REQUEST_BODY_LIMIT_BYTES) {
+    throw new RequestBodyTooLargeError();
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(rawUtf8Json);
+  } catch {
+    throw new InvalidPolicyJsonError();
+  }
+  return parsePolicyCreateJson(decoded);
+}

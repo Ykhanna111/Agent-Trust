@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
 import {
   AuthenticationRejected,
   AuthenticationUnavailable,
@@ -16,6 +17,7 @@ import {
 } from "@agenttrust/policy-management";
 import { PolicyPostgresUnavailable } from "@agenttrust/policy-postgres";
 import { buildApp } from "./app.js";
+import { createHmacKeyRing } from "./hmac-key-ring.js";
 
 describe("API application", () => {
   const apps: ReturnType<typeof buildApp>[] = [];
@@ -177,6 +179,49 @@ describe("API application", () => {
     return app;
   }
 
+  function policyCreateApp(authenticate: "valid" | "rejected" = "valid") {
+    const app = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader(value) {
+            if (authenticate !== "valid" || value !== "Bearer valid-token") {
+              throw new AuthenticationRejected();
+            }
+            return principal;
+          },
+        },
+        hmacKeyRing: {
+          currentKeyId: "test-key",
+          generateDigest() {
+            return { keyId: "test-key", digest: "A".repeat(43) };
+          },
+          verifyDigest() {
+            return "MATCH";
+          },
+        },
+        idempotencyReservationWaitMilliseconds: 100,
+        policyManagementService: {
+          async createPolicyIdempotently(actor, prepareRequest) {
+            expect(actor).toEqual({
+              actorId: "identity-verified",
+              tenantId: "tenant-1",
+            });
+            prepareRequest();
+            return { outcome: "CREATED", record: version };
+          },
+          listPolicySummaries: async () => page,
+          getPolicySummary: async () => summary,
+          listVersionPage: async () => versionPage,
+          getVersion: async () => version,
+          listEventPage: async () => eventPage,
+        },
+      },
+    );
+    apps.push(app);
+    return app;
+  }
+
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
   });
@@ -211,6 +256,291 @@ describe("API application", () => {
         message: "Request payload exceeds the API size limit.",
       },
     });
+  });
+
+  it("creates policies only with one well-formed Idempotency-Key header", async () => {
+    const app = policyCreateApp();
+    const baseRequest = {
+      method: "POST" as const,
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer valid-token",
+        "content-type": "application/json",
+      },
+      payload: JSON.stringify({ name: "Policy", rules: [] }),
+    };
+
+    for (const invalidKey of [
+      undefined,
+      "",
+      "A".repeat(21),
+      "A".repeat(129),
+      "A".repeat(21) + "!",
+      ` ${"A".repeat(22)}`,
+      `${"A".repeat(22)},${"B".repeat(22)}`,
+      `${"A".repeat(22)}\n`,
+    ]) {
+      const response = await app.inject({
+        ...baseRequest,
+        headers: {
+          ...baseRequest.headers,
+          ...(invalidKey === undefined
+            ? {}
+            : { "idempotency-key": invalidKey }),
+        },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_IDEMPOTENCY_KEY");
+    }
+
+    const repeated = await app.inject({
+      ...baseRequest,
+      headers: {
+        ...baseRequest.headers,
+        "idempotency-key": ["A".repeat(22), "B".repeat(22)],
+      },
+    });
+    expect(repeated.statusCode).toBe(400);
+    expect(repeated.json().error.code).toBe("INVALID_IDEMPOTENCY_KEY");
+
+    const created = await app.inject({
+      ...baseRequest,
+      headers: {
+        ...baseRequest.headers,
+        "idempotency-key": "A".repeat(22),
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.headers.location).toBe(
+      "/v1/tenants/tenant-1/policies/policy-a/versions/1",
+    );
+  });
+
+  it("fails closed when policy idempotency keys or bounded wait are unavailable", async () => {
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "configuration-test",
+      keys: [
+        {
+          id: "configuration-test",
+          secret: Buffer.alloc(32, 77).toString("base64url"),
+        },
+      ],
+    });
+
+    for (const missing of ["key-ring", "wait"] as const) {
+      let createCalls = 0;
+      const app = buildApp(
+        { logger: false },
+        {
+          identityAuthenticator: {
+            async authenticateAuthorizationHeader() {
+              return principal;
+            },
+          },
+          ...(missing === "key-ring" ? {} : { hmacKeyRing: keyRing }),
+          ...(missing === "wait"
+            ? {}
+            : { idempotencyReservationWaitMilliseconds: 100 }),
+          policyManagementService: {
+            async createPolicyIdempotently() {
+              createCalls += 1;
+              throw new Error("unexpected create call");
+            },
+            async listPolicySummaries() {
+              return page;
+            },
+            async getPolicySummary() {
+              return summary;
+            },
+            async listVersionPage() {
+              return versionPage;
+            },
+            async getVersion() {
+              return version;
+            },
+            async listEventPage() {
+              return eventPage;
+            },
+          },
+        },
+      );
+      apps.push(app);
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/tenants/tenant-1/policies",
+        headers: {
+          authorization: "Bearer valid-token",
+          "content-type": "application/json",
+          "idempotency-key": "A".repeat(22),
+        },
+        payload: JSON.stringify({ name: "Policy", rules: [] }),
+      });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json().error.code).toBe("SERVICE_UNAVAILABLE");
+      expect(createCalls).toBe(0);
+    }
+  });
+
+  it("rejects duplicate, malformed, invalid UTF-8, and oversized raw policy JSON", async () => {
+    const app = policyCreateApp();
+    const request = {
+      method: "POST" as const,
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer valid-token",
+        "content-type": "application/json",
+        "idempotency-key": "A".repeat(22),
+      },
+    };
+
+    for (const payload of [
+      '{"name":"P","name":"P","rules":[]}',
+      '{"name":"P","\\u006eame":"P","rules":[]}',
+      '{"name":"P","rules":[{"ruleId":"r","effect":"DENY","priority":1,"match":{"x":1,"x":1}}]}',
+      '{"name":',
+      '{"name":"P","rules":[]} true',
+      Buffer.from([0xff]),
+    ]) {
+      const response = await app.inject({
+        ...request,
+        payload,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    }
+
+    const oversized = await app.inject({
+      ...request,
+      payload: `{"name":"${"x".repeat(1_048_576)}","rules":[]}`,
+    });
+    expect(oversized.statusCode).toBe(413);
+  });
+
+  it("returns the documented safe error for unsupported policy content types", async () => {
+    const app = policyCreateApp();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer valid-token",
+        "content-type": "text/plain",
+        "idempotency-key": "A".repeat(22),
+      },
+      payload: "UnsupportedContentCanary",
+    });
+
+    expect(response.statusCode).toBe(415);
+    expect(response.json()).toEqual({
+      error: {
+        code: "UNSUPPORTED_MEDIA_TYPE",
+        message: "Content type must be application/json.",
+      },
+    });
+    expect(response.body).not.toContain("UnsupportedContentCanary");
+  });
+
+  it("authenticates before accepting caller-controlled identity or tenant fields", async () => {
+    const unauthenticated = policyCreateApp("rejected");
+    const rejected = await unauthenticated.inject({
+      method: "POST",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer invalid-token",
+        "content-type": "application/json",
+        "idempotency-key": "A".repeat(22),
+      },
+      payload: JSON.stringify({ name: "Policy", rules: [] }),
+    });
+    expect(rejected.statusCode).toBe(401);
+
+    const app = policyCreateApp();
+    const injected = await app.inject({
+      method: "POST",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer valid-token",
+        "content-type": "application/json",
+        "idempotency-key": "A".repeat(22),
+      },
+      payload: JSON.stringify({
+        name: "Policy",
+        rules: [],
+        tenantId: "tenant-attacker",
+        actorId: "identity-attacker",
+        role: "owner",
+        permissions: ["policy:create"],
+      }),
+    });
+    expect(injected.statusCode).toBe(400);
+  });
+
+  it("redacts idempotency headers and excludes sensitive payload data from logs", async () => {
+    const stream = new PassThrough();
+    let output = "";
+    stream.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    const secret = Buffer.alloc(32, 87);
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "logging-test",
+      keys: [{ id: "logging-test", secret: secret.toString("base64url") }],
+    });
+    const app = buildApp(
+      { logger: { level: "info", stream } },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader() {
+            return principal;
+          },
+        },
+        hmacKeyRing: keyRing,
+        idempotencyReservationWaitMilliseconds: 100,
+        policyManagementService: {
+          async createPolicyIdempotently(_actor, prepareRequest) {
+            prepareRequest();
+            return { outcome: "CREATED", record: version };
+          },
+          listPolicySummaries: async () => page,
+          getPolicySummary: async () => summary,
+          listVersionPage: async () => versionPage,
+          getVersion: async () => version,
+          listEventPage: async () => eventPage,
+        },
+      },
+    );
+    apps.push(app);
+
+    const rawKey = "LogCanaryKey-01234567890123456789";
+    const body = JSON.stringify({
+      name: "SensitivePolicyBodyCanary",
+      description: "SensitivePolicyDescriptionCanary",
+      rules: [],
+    });
+    const digest = keyRing.generateDigest(
+      '{"name":"SensitivePolicyBodyCanary","rules":[]}',
+      "policy.create.v1",
+    );
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/tenants/tenant-1/policies",
+      headers: {
+        authorization: "Bearer valid-token",
+        "content-type": "application/json",
+        "idempotency-key": rawKey,
+      },
+      payload: body,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(response.statusCode).toBe(201);
+    expect(output).not.toContain(rawKey);
+    expect(output).not.toContain(body);
+    expect(output).not.toContain("SensitivePolicyBodyCanary");
+    expect(output).not.toContain("SensitivePolicyDescriptionCanary");
+    expect(output).not.toContain(secret.toString("base64url"));
+    expect(output).not.toContain(digest.digest);
   });
 
   it("returns a safe not-found error response", async () => {

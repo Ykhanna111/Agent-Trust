@@ -66,6 +66,12 @@ const app = buildApp(
     ...(config.hmacKeyRing === undefined
       ? {}
       : { hmacKeyRing: config.hmacKeyRing }),
+    ...(config.idempotencyReservationWaitMilliseconds === undefined
+      ? {}
+      : {
+          idempotencyReservationWaitMilliseconds:
+            config.idempotencyReservationWaitMilliseconds,
+        }),
     ...(policyManagementService === undefined
       ? {}
       : { policyManagementService }),

@@ -139,6 +139,39 @@ export interface PolicyRepositoryTransaction extends PolicyAuthorizationTransact
   ): Promise<PolicyEventPage>;
 }
 
+export type PolicyCreateIdempotencyReservationInput = {
+  keyFingerprint: string;
+  requestDigest: string;
+  hmacKeyId: string;
+};
+
+export type PolicyCreateIdempotencyReservationAttempt =
+  { status: "RESERVED" } | { status: "EXISTS" };
+
+export type PolicyCreateIdempotencyRecord = {
+  state: "PENDING" | "COMPLETED";
+  requestDigest: string;
+  hmacKeyId: string;
+  policyReference?: { policyId: string; version: 1 };
+  createdAt: string;
+  completedAt?: string;
+};
+
+export interface PolicyCreateIdempotencyTransaction {
+  attemptPolicyCreateIdempotencyReservation(
+    input: PolicyCreateIdempotencyReservationInput,
+    reservationWaitMilliseconds: number,
+  ): Promise<PolicyCreateIdempotencyReservationAttempt>;
+  getPolicyCreateIdempotencyReservation(
+    keyFingerprint: string,
+  ): Promise<PolicyCreateIdempotencyRecord | undefined>;
+  completePolicyCreateIdempotencyReservation(input: {
+    keyFingerprint: string;
+    policyId: string;
+    policyVersion: 1;
+  }): Promise<void>;
+}
+
 /**
  * Each transaction callback must commit all record and event changes atomically
  * or commit none. Implementations must serialize/CAS conflicting aggregate

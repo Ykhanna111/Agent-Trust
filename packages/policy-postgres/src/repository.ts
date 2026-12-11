@@ -1,5 +1,6 @@
 import {
   PolicyAuthorizationDenied,
+  PolicyIdempotencyReservationWaitTimeout,
   PolicyManagementError,
   PolicyRepositoryConflict,
 } from "@agenttrust/policy-management";
@@ -19,8 +20,18 @@ import {
   type PolicyVersionRecord,
 } from "@agenttrust/policy-management";
 import type {
+  PolicyCreateIdempotencyRecord,
+  PolicyCreateIdempotencyReservationAttempt,
+  PolicyCreateIdempotencyReservationInput,
+  PolicyCreateIdempotencyTransaction,
   PolicyRepository,
   PolicyRepositoryTransaction,
+} from "@agenttrust/policy-management";
+export type {
+  PolicyCreateIdempotencyRecord,
+  PolicyCreateIdempotencyReservationAttempt,
+  PolicyCreateIdempotencyReservationInput,
+  PolicyCreateIdempotencyTransaction,
 } from "@agenttrust/policy-management";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import {
@@ -97,7 +108,19 @@ function isManagementError(
   return (
     error instanceof PolicyManagementError ||
     error instanceof PolicyRepositoryConflict ||
+    error instanceof PolicyIdempotencyReservationWaitTimeout ||
     error instanceof PolicyAuthorizationDenied
+  );
+}
+
+function isEngineGeneratedLockTimeoutError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "55P03" &&
+    "routine" in error &&
+    error.routine === "ProcessInterrupts"
   );
 }
 
@@ -324,25 +347,45 @@ class PostgresPolicyTransaction implements PolicyPostgresTransaction {
 
   async attemptPolicyCreateIdempotencyReservation(
     input: PolicyCreateIdempotencyReservationInput,
+    reservationWaitMilliseconds: number,
   ): Promise<PolicyCreateIdempotencyReservationAttempt> {
     assertPolicyCreateIdempotencyInput(input);
+    if (
+      !Number.isSafeInteger(reservationWaitMilliseconds) ||
+      reservationWaitMilliseconds < 1 ||
+      reservationWaitMilliseconds > 2_147_483_647
+    ) {
+      throw new PolicyManagementError("IDEMPOTENCY_UNAVAILABLE");
+    }
     const { tenantId, identityId } = this.requireIdempotencyContext();
-    const result = await this.client.query(
-      `INSERT INTO policy_create_idempotency (
-         tenant_id, identity_id, operation, operation_version,
-         key_fingerprint, request_digest, hmac_key_id, state
-       ) VALUES ($1, $2, 'policy.create', 1, $3, $4, $5, 'PENDING')
-       ON CONFLICT (
-         tenant_id, identity_id, operation, operation_version, key_fingerprint
-       ) DO NOTHING`,
-      [
-        tenantId,
-        identityId,
-        input.keyFingerprint,
-        input.requestDigest,
-        input.hmacKeyId,
-      ],
-    );
+    await this.client.query("SELECT set_config('lock_timeout', $1, true)", [
+      `${reservationWaitMilliseconds}ms`,
+    ]);
+    let result;
+    try {
+      result = await this.client.query(
+        `INSERT INTO policy_create_idempotency (
+           tenant_id, identity_id, operation, operation_version,
+           key_fingerprint, request_digest, hmac_key_id, state
+         ) VALUES ($1, $2, 'policy.create', 1, $3, $4, $5, 'PENDING')
+         ON CONFLICT (
+           tenant_id, identity_id, operation, operation_version, key_fingerprint
+         ) DO NOTHING`,
+        [
+          tenantId,
+          identityId,
+          input.keyFingerprint,
+          input.requestDigest,
+          input.hmacKeyId,
+        ],
+      );
+    } catch (error) {
+      if (isEngineGeneratedLockTimeoutError(error)) {
+        throw new PolicyIdempotencyReservationWaitTimeout();
+      }
+      throw error;
+    }
+    await this.client.query("SELECT set_config('lock_timeout', '0', true)");
     return result.rowCount === 1
       ? { status: "RESERVED" }
       : { status: "EXISTS" };
@@ -1178,38 +1221,6 @@ export interface PolicyPostgresRepository extends PolicyRepository {
 export type PolicyPostgresTransaction = PolicyRepositoryTransaction &
   PolicyCreateIdempotencyTransaction;
 
-export type PolicyCreateIdempotencyReservationInput = {
-  keyFingerprint: string;
-  requestDigest: string;
-  hmacKeyId: string;
-};
-
-export type PolicyCreateIdempotencyReservationAttempt =
-  { status: "RESERVED" } | { status: "EXISTS" };
-
-export type PolicyCreateIdempotencyRecord = {
-  state: "PENDING" | "COMPLETED";
-  requestDigest: string;
-  hmacKeyId: string;
-  policyReference?: { policyId: string; version: 1 };
-  createdAt: string;
-  completedAt?: string;
-};
-
-export interface PolicyCreateIdempotencyTransaction {
-  attemptPolicyCreateIdempotencyReservation(
-    input: PolicyCreateIdempotencyReservationInput,
-  ): Promise<PolicyCreateIdempotencyReservationAttempt>;
-  getPolicyCreateIdempotencyReservation(
-    keyFingerprint: string,
-  ): Promise<PolicyCreateIdempotencyRecord | undefined>;
-  completePolicyCreateIdempotencyReservation(input: {
-    keyFingerprint: string;
-    policyId: string;
-    policyVersion: 1;
-  }): Promise<void>;
-}
-
 export function createPolicyPostgresRepository(
   input: PolicyPostgresConfig | NodeJS.ProcessEnv = parsePolicyPostgresConfig(),
 ): PolicyPostgresRepository {
@@ -1244,6 +1255,10 @@ export function createPolicyPostgresRepository(
         throw new PolicyPostgresUnavailable();
       }
       let discardClient = false;
+      const onClientError = () => {
+        discardClient = true;
+      };
+      client.on("error", onClientError);
       try {
         await client.query("BEGIN");
         const result = await work(new PostgresPolicyTransaction(client));
@@ -1257,6 +1272,9 @@ export function createPolicyPostgresRepository(
         }
         throw mapDatabaseError(error);
       } finally {
+        if (!discardClient) {
+          client.off("error", onClientError);
+        }
         client.release(discardClient);
       }
     },

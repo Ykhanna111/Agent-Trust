@@ -1,18 +1,22 @@
 # Durable API idempotency v1 — approved architecture and implementation status
 
 - **Status:** Policy-create-only architecture approved on 2026-12-05.
-  Task 06.3 persistence implementation is reported complete and awaits
-  independent acceptance. End-to-end reservation, replay, and HTTP mutation
-  integration remain unimplemented.
+  Task 06.3 independent audit disposition is Accept with Follow-up. Task 06.4
+  implementation's independent audit disposition is Accept with Follow-up
+  (2026-12-11), with the LOW PostgreSQL 17 `ProcessInterrupts` compatibility
+  follow-up retained. Task 06.5 final integration evidence is complete with a
+  recommendation of ACCEPT WITH FOLLOW-UP; external operational sign-offs
+  remain pending.
 - **Date:** 2026-11-30
 - **Roadmap:** Phase 1.6 — Protected Policy API & Tenant Provisioning Guardrails.
 
 The approved initial scope is durable duplicate-creation protection for policy
 creation only. Tenant-create idempotency is deferred and excluded; it requires
-a separate product-owner decision and ADR update. No policy-create HTTP
-mutation route currently supports an idempotency key. Phase 1.6 remains IN
-PROGRESS with Tasks 01–05 accepted, Task 06.3 implementation reported complete
-pending independent acceptance, and Tasks 06.4–06.5 not started. Phase 1.7
+a separate product-owner decision and ADR update. The protected policy-create
+route now supports the approved idempotency contract; other mutation routes
+remain unimplemented. Phase 1.6 remains IN PROGRESS with Tasks 01–05 accepted,
+Task 06.3 and 06.4 audits accepted with follow-up, and Task 06.5 evidence
+complete with a recommendation of ACCEPT WITH FOLLOW-UP. Phase 1.7
 remains IN PROGRESS; acceptance is blocked. See the
 [policy API specification](policy-api-v1.md), [ADR-0005](decisions/ADR-0005-tenant-creation-admission-guard.md),
 and [ADR-0006](decisions/ADR-0006-durable-api-idempotency.md).
@@ -32,13 +36,12 @@ Task 06.2 currently provides pure, independently tested helpers for:
 - injectable, versioned HMAC-SHA-256 request digests and key-ring parsing;
 - an explicit 1 MiB (1,048,576-byte) Fastify request-body limit.
 
-These helpers do not create policy or tenant resources, protect HTTP mutations,
-or replay results. Migration `0008_policy_create_idempotency.sql` and
-transaction-scoped policy-create persistence have been implemented and
-real-PostgreSQL tested; independent acceptance is pending. No mutation route,
-end-to-end reservation/replay integration, or external cache has been
-implemented. Tenant-create idempotency remains excluded from the approved
-scope.
+The `POST /v1/tenants/:tenantId/policies` route uses these helpers through a
+narrow Fastify parser scope that retains raw UTF-8 bytes until duplicate-aware
+parsing. The route/service path uses migration `0008` and the existing
+`PolicyRepository.transact` callback for authorization, reservation, policy,
+version, lifecycle event, outcome completion, and commit. Tenant-create
+idempotency remains excluded from the approved scope.
 
 The public key helper accepts an untrusted header value and returns only its
 fingerprint. It does not expose, persist, or log the raw key. The duplicate
@@ -48,13 +51,12 @@ parsing. Duplicate names are rejected regardless of whether their values are
 equal. The canonicalization boundary rejects unsupported runtime objects such
 as `Date` and class instances rather than allowing `toJSON` to transform them.
 
-- `PolicyManagementService.createPolicy` generates a policy ID and writes the
-  aggregate, first version, and successful lifecycle event through one
-  `PolicyRepository.transact` callback. Migration `0008` adds policy-create
-  reservation records, and the PostgreSQL transaction exposes narrow
-  reservation lookup/insert/completion operations. The later route/service
-  integration must use this same transaction to atomically write the resource,
-  initial version, lifecycle event, and completed outcome.
+- `PolicyManagementService.createPolicyIdempotently` checks current
+  `policy:create` permission inside the transaction, then prepares the
+  validated command, reserves the key, writes policy/version/event, completes
+  the reference, and returns only after commit. Replay verifies the stored
+  historical HMAC key and digest, rechecks `policy:read`, and validates the
+  referenced policy/version before returning a reference.
 - `TenantPostgresRepository.createTenant` writes the tenant, initial owner
   membership, and tenant-created event in one transaction. It generates a
   tenant ID itself. No key, deduplication record, or replay contract exists.
@@ -69,8 +71,10 @@ as `Date` and class instances rather than allowing `toJSON` to transform them.
 
 ## 2. Approved key and request identity boundaries
 
-Require exactly one `Idempotency-Key` header on each create request once the
-contract is implemented. Proposed format:
+Require exactly one `Idempotency-Key` header on each policy-create request.
+The route inspects the actual raw header instances and rejects repeated,
+array-valued, comma-combined, missing, empty, whitespace/newline, malformed,
+or out-of-range values before using the validated key fingerprint. Format:
 
 - 22–128 ASCII characters from `[A-Za-z0-9_-]`; maximum length is 128.
 - Clients generate at least 128 bits of cryptographically secure randomness.
@@ -102,12 +106,12 @@ raw key. The request digest is a separate HMAC-SHA-256 over the canonical
 request and uses a server-held, versioned digest key. This keyed digest avoids
 making low-entropy or guessable request fields testable through an offline
 dictionary against the database. All serving replicas must use the same
-configured key ring. Before mutation-route integration, the HMAC ring is
-optional so existing API operation does not require unused secrets. Both
-configuration variables must be present together if configuring a ring.
-Any future operation that requires HMAC must obtain the ring through the
-fail-closed typed accessor; absent current or referenced historical keys must
-never fall back to another key or an unkeyed digest. Store the digest key
+configured key ring. The ring may be absent for deployments not using the
+route, but policy creation fails closed with sanitized `503` if it is absent.
+Both configuration variables must be present together if configuring a ring.
+Any operation that requires HMAC must obtain the ring through the fail-closed
+typed accessor; absent current or referenced historical keys must never fall
+back to another key or an unkeyed digest. Store the digest key
 identifier, never the secret. Retain each old digest key while any corresponding
 record remains, or require an approved migration strategy before retiring it.
 Do not log request digests.
@@ -134,8 +138,8 @@ normalized command that determines the new resource:
 The API enforces an explicit 1 MiB transport limit of 1,048,576 UTF-8 bytes
 through Fastify's `bodyLimit` setting and the raw JSON helper independently
 checks the same limit before parsing or canonicalizing input. A future
-oversized policy-create request must return `413 PAYLOAD_TOO_LARGE`. Domain-valid
-policy data may exceed this HTTP transport limit because the limit is an
+oversized policy-create request returns `413`. Domain-valid policy data may
+exceed this HTTP transport limit because the limit is an
 HTTP transport envelope constraint and is separate from policy-domain limits. Do not
 persist the submitted body.
 
@@ -146,9 +150,9 @@ and a JSON key ring supplied through `HMAC_CURRENT_KEY_ID` and
 `HMAC_KEYS_JSON`. Each secret is base64url-encoded and must provide at least
 32 bytes. When a ring is configured, configuration rejects a missing or
 unknown current key, duplicate or malformed identifiers, malformed base64url,
-and insufficient key material. The ring may be absent before mutation-route
-integration; any operation that requires it fails closed through the typed
-unavailable outcome described above.
+and insufficient key material. The ring may be absent when policy creation is
+not used; the protected create route requires it and fails closed through the
+typed unavailable outcome described above.
 
 Generated SHA-256 HMAC digests use the canonical 43-character unpadded
 Base64url encoding for exactly 32 bytes. Verification rejects padding,
@@ -211,12 +215,12 @@ with:
   operational indexes justified by query and cleanup plans. Parameterize all
   database queries.
 
-The PostgreSQL repository exposes transaction-scoped operations to locate
-reservation metadata, attempt a unique reservation, retrieve existing state,
-and record a completed stable reference. These operations belong to the
-existing policy transaction boundary and are not yet integrated into an HTTP
-mutation route or end-to-end create flow. Do not expose a raw `PoolClient` to
-services or route handlers.
+The PostgreSQL repository exposes transaction-scoped operations to attempt a
+unique reservation, retrieve existing state, and record a completed stable
+reference. Reservation insertion applies the configured finite PostgreSQL
+`lock_timeout` only to that statement and restores it before policy writes.
+These operations are integrated into the existing policy transaction; do not
+expose a raw `PoolClient` to services or route handlers.
 
 The key record should contain only the key fingerprint, keyed request digest
 and key ID, trusted scope identifiers, stable resource reference, and minimal
@@ -226,27 +230,31 @@ records.
 
 ## 4. Transaction and concurrency contract
 
-For policy creation, the approved transaction contract is:
+For policy creation, the implemented transaction contract is:
 
 1. Authenticate and derive the active internal identity from verified server
-   context. Validate the request and key and compute the canonical digest
-   before database writes.
-2. Begin the existing PostgreSQL transaction. Recheck current authorization
-   in that transaction before looking up or returning a stored outcome.
-3. Generate a candidate resource ID and attempt a reservation. The unique
-   constraint serializes identical scoped keys.
-4. If the reservation is new, perform only that operation's creation work.
-   Policy creation persists the aggregate, version 1, successful lifecycle
-   event, and completed outcome atomically.
-5. Commit all writes together. Any exception, conflict, or failed lifecycle
-   event rolls back the resource, event, and key record.
+   context. Extract exactly one valid header without logging or persisting its
+   raw value.
+2. Begin the existing PostgreSQL transaction and authorize current
+   `policy:create` permission against active identity, membership, and tenant
+   rows.
+3. Parse raw JSON with duplicate-name detection, validate the request schema,
+   canonicalize the validated command, and compute the key fingerprint and
+   HMAC digest before reservation.
+4. Attempt a reservation. The unique constraint serializes identical scoped
+   keys.
+5. If new, create the policy, initial version, lifecycle event, and completed
+   reference in the same transaction. If existing, verify its historical HMAC
+   key and digest, reauthorize `policy:read`, and validate the referenced
+   policy/version before returning a replay result.
+6. Commit writes together. Any exception, conflict, or failed lifecycle event
+   rolls back the resource, version, event, and idempotency outcome.
 
-This behavior is an accepted target contract for Task 06.4, not implemented
-end-to-end by Task 06.3. The candidate ID generated by a losing concurrent
-request is discarded and never disclosed. A unique-index conflict must not be
-treated as success until the existing committed record is read and its digest
-and current authorization are checked. Database uniqueness remains the
-correctness boundary across replicas.
+Task 06.4 implements this contract and its independent audit returned Accept
+with Follow-up on 2026-12-11. A losing concurrent request does not generate or
+disclose a candidate policy ID. A unique-index conflict is never treated as
+success until the committed record, digest, and current authorization are
+checked. Database uniqueness remains the correctness boundary across replicas.
 
 An uncommitted reservation is invisible to other transactions. A concurrent
 same-key request waits on the uniqueness conflict:
@@ -255,34 +263,35 @@ same-key request waits on the uniqueness conflict:
   follows replay or key-mismatch behavior.
 - If the first transaction rolls back, the waiting request may reserve the
   key and become the first creator.
-- Set a finite, transaction-local PostgreSQL lock wait for reservation
-  conflicts. Its value must be selected and approved as an operational
-  decision; none is chosen here. If that specific reservation wait expires,
-  roll back and return `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` without a
-  resource reference. Include `Retry-After` only if a reliable retry interval
-  is configured. Do not confuse unrelated database lock failures with this
-  response; unclassified persistence failures return `503`.
+- The route requires `IDEMPOTENCY_RESERVATION_WAIT_MS`, a positive integer no
+  greater than PostgreSQL's millisecond integer range. There is no default;
+  absent configuration makes policy creation return sanitized `503`, and
+  malformed configured values fail configuration. The numerical value remains
+  unselected pending load testing. The repository applies the configured
+  `lock_timeout` only to the unique reservation statement. A lock timeout from
+  that exact statement maps to `409 IDEMPOTENCY_REQUEST_IN_PROGRESS`; timeout,
+  deadlock, serialization, connection, and other failures elsewhere map to
+  sanitized `503`. No transaction retries are performed.
 
 The existing repositories already commit resource and corresponding lifecycle
 event atomically. Idempotency outcome must join—not replace—that guarantee.
 A completed idempotency record without its resource/event, or a resource/event
 without its record, must be impossible after commit. This atomic create contract
-and the bounded concurrent wait are not yet integrated or accepted as
-implemented behavior.
+and the bounded concurrent wait are implemented and await independent review.
 
 ## 5. Replay and error contract
 
 Do not store or promise the original HTTP response snapshot. Store a stable
-resource reference and return the following proposed behavior:
+resource reference and return the following behavior:
 
-| Case                                                        | Proposed response                                                                                                                                                                                                                                                                                            |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A. First successful request                                 | Existing policy-create response: `201 Created`, its normal response body, and `Location`. The future route must commit the policy, lifecycle event, and idempotency outcome atomically.                                                                                                                      |
-| B. Repeated key and same canonical request                  | `200 OK`, `Idempotency-Replayed: true`, and a minimal body containing the stable policy resource URI/reference only. Do not repeat the original policy definition. The caller follows the reference with an ordinary authorized `GET`, which returns current state, not the original creation-time snapshot. |
-| C. Same scoped key, different canonical request             | `409 IDEMPOTENCY_KEY_REUSED`, generic envelope, no resource identifier or stored body. Do not mutate state.                                                                                                                                                                                                  |
-| D. Same key while first request is executing                | Wait on the unique reservation up to the approved lock wait. If it commits, return case B or C. If it rolls back, this request may become case A. If the wait expires, return `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` with no resource details.                                                                |
-| E. Client retries after commit but acknowledgement was lost | The committed resource and outcome are both present. After fresh authentication and authorization, same key/body returns case B; a changed body returns case C. If the database is unavailable, fail closed with `503` and resolve only after availability returns.                                          |
-| F. Retry after failed/rolled-back transaction               | No durable key outcome, resource, or successful event remains. A retry may become a new first request and return case A, or receive the current validation/authorization failure. Deterministic errors are not cached as successful outcomes.                                                                |
+| Case                                                        | Proposed response                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A. First successful request                                 | `201 Created`, normal policy-create response body, and `Location`. The policy, initial version, lifecycle event, and idempotency outcome commit atomically.                                                                                                                         |
+| B. Repeated key and same canonical request                  | `200 OK`, `Idempotency-Replayed: true`, and a minimal stable policy/version reference only. Do not repeat the original policy definition. The caller follows the reference with an ordinary authorized `GET`, which returns current state, not the original creation-time snapshot. |
+| C. Same scoped key, different canonical request             | `409 IDEMPOTENCY_KEY_REUSED`, generic envelope, no resource identifier or stored body. Do not mutate state.                                                                                                                                                                         |
+| D. Same key while first request is executing                | Wait on the unique reservation up to the approved lock wait. If it commits, return case B or C. If it rolls back, this request may become case A. If the wait expires, return `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` with no resource details.                                       |
+| E. Client retries after commit but acknowledgement was lost | The committed resource and outcome are both present. After fresh authentication and authorization, same key/body returns case B; a changed body returns case C. If the database is unavailable, fail closed with `503` and resolve only after availability returns.                 |
+| F. Retry after failed/rolled-back transaction               | No durable key outcome, resource, or successful event remains. A retry may become a new first request and return case A, or receive the current validation/authorization failure. Deterministic errors are not cached as successful outcomes.                                       |
 
 Policy replay must revalidate the current authenticated internal identity,
 active tenant membership, and current `policy:create` permission inside the
@@ -343,20 +352,43 @@ rate-limiting system for this feature.
 - The new table has no historical request keys to backfill: previous policy
   creation requests did not carry them. Existing resources remain valid but
   cannot be retroactively associated with a client key.
-- Roll out schema before code that requires it. The persistence methods exist,
-  but no create route currently uses them. Do not expose an idempotent create
-  route until all writers use the new transaction contract and fail closed on
-  missing schema, digest configuration, or required transaction methods.
+- Roll out schema before code that requires it. The policy-create route uses
+  the transaction methods and fails closed on missing schema, digest
+  configuration, reservation-wait configuration, or required transaction
+  methods.
 - Tenant creation remains hard-disabled under ADR-0005. Tenant-create
   idempotency is deferred and does not authorize self-service.
 
 ## 8. Required verification
 
-Task 06.3's persistence tests have run against an isolated PostgreSQL 17
-database: 26 integration tests passed, including fresh migration, upgrade,
+Task 06.3's persistence tests ran against an isolated PostgreSQL 17
+database: 27 integration tests passed, including fresh migration, upgrade,
 checksum/repeat, rollback, restricted-role grants, RLS isolation, constraints,
-and persistence lifecycle/data-minimization checks. Full create/replay and
-concurrency acceptance remains for Tasks 06.4–06.5. Tenant-create tests are
+and persistence lifecycle/data-minimization checks. The independent audit
+disposition is Accept with Follow-up.
+
+Task 06.4's final implementation-run PostgreSQL 17.12 integration suite passed
+35 tests with zero skipped. It includes first create and reference-only replay,
+canonical property-order equivalence, same-key/different-request conflict,
+concurrent identical and different-body requests, a PostgreSQL-generated
+reservation lock timeout, a waiter creating after the winner rolls back,
+trigger-injected failures at the policy/version/event/outcome write stages,
+database-generated active-connection termination with rollback,
+current-authorization changes, missing historical HMAC key, and stale-
+reference denial. The implementation-run full suite passed 161 tests with zero
+skipped across 16 files. The independent reviewer separately reran 71
+non-database tests across five files. Route tests cover actual raw header
+instances, duplicate/escaped/nested JSON properties, malformed JSON, body
+limits, caller-controlled identity/tenant fields, UTF-8 rejection, and log
+redaction.
+
+Synthetic SQLSTATE checks prove only that injected `40001`, `40P01`, `55P03`,
+and `57014` errors outside the reservation operation map to sanitized
+unavailability. They are not evidence of engine-generated serialization or
+deadlock failures. The separate LOW follow-up remains to revalidate the
+internal `ProcessInterrupts` diagnostic across PostgreSQL 17 minor versions
+and future image upgrades. Task 06.5 final integration evidence is complete
+with a recommendation of ACCEPT WITH FOLLOW-UP. Tenant-create tests are
 excluded from this approved scope.
 
 The remaining end-to-end policy-create verification must cover:
@@ -407,13 +439,20 @@ and implementation evidence remain outstanding:
 - **Load testing:** choose the configurable bounded reservation wait from
   measured behavior. The exact numerical timeout remains unapproved; two
   seconds is not a fixed approved value.
-- **Implementation/acceptance:** complete the same-transaction create flow,
-  current-authorization replay, bounded waiting, and Task 06.5 test and
-  independent acceptance work. Task 06.3 implementation is reported complete
-  pending independent acceptance.
+- **Task 06.3 Accept with Follow-up:** add direct assertions for exact named
+  constraint mappings; a dedicated statement-timeout regression; engine-
+  generated serialization/deadlock verification where a deterministic fixture
+  is feasible; production database role/grant/inheritance review; HMAC secret
+  custody and rotation; historical key retention; backup and recovery;
+  monitoring and capacity; and load-tested reservation-wait configuration.
+- **Task 06.4:** independent audit returned Accept with Follow-up on
+  2026-12-11; preserve the LOW `ProcessInterrupts` compatibility follow-up.
+  Task 06.5 final integration evidence is complete with a recommendation of
+  ACCEPT WITH FOLLOW-UP. No Phase 1 completion or production-readiness claim
+  follows from Task 06.4.
 
-Task 06.3 does not provide durable idempotency protection to an HTTP create
-endpoint. Task 06.4 and Task 06.5 remain not started; Phase 1 is not complete.
+Phase 1 remains IN PROGRESS; no runtime enforcement or tenant self-service is
+enabled by this work.
 
 ## References
 

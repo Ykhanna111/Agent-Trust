@@ -10,6 +10,8 @@ import type {
   PolicyAuthorizationPort,
   PolicyClock,
   PolicyEventIdProvider,
+  PolicyCreateIdempotencyRecord,
+  PolicyCreateIdempotencyTransaction,
   PolicyIdProvider,
   PolicyRepository,
   PolicyRepositoryTransaction,
@@ -204,52 +206,107 @@ export class PolicyManagementService {
   ): Promise<PolicyVersionRecord> {
     const actor = actorContext(actorInput);
     const parsedInput = actionInput(input);
-    const policyId = this.dependencies.policyIds.nextPolicyId();
-    policyTarget(policyId, 1);
-    const definition = safeDefinition({
-      schemaVersion: "1",
-      policyId,
-      policyVersion: "1",
-      tenantId: actor.tenantId,
-      ...parsedInput,
-    });
-    const now = timestamp(this.dependencies.clock);
-
-    const record = safeRecord({
-      definition,
-      lifecycle: {
-        state: "draft",
-        versionNumber: 1,
-        revision: 1,
-        createdBy: actor.actorId,
-        lastModifiedBy: actor.actorId,
-        createdAt: now,
-        lastModifiedAt: now,
-      },
-    });
-    const event = lifecycleEvent(
-      this.dependencies,
-      eventFields(
-        actor,
-        policyId,
-        1,
-        "POLICY_CREATED",
-        "CREATED",
-        "SUCCEEDED",
-        { revision: 1, aggregateRevision: 1 },
-      ),
-    );
+    const { record, event } = this.createPolicyRecords(actor, parsedInput);
 
     return this.withAuthorization(
       actor,
       "policy:create",
-      policyId,
+      record.definition.policyId,
       1,
       async (transaction) => {
         await transaction.createPolicy({ record, events: [event] });
         return record;
       },
     );
+  }
+
+  async createPolicyIdempotently(
+    actorInput: unknown,
+    prepareRequest: () => PreparedPolicyCreateIdempotencyRequest,
+    verifyDigest: (
+      prepared: PreparedPolicyCreateIdempotencyRequest,
+      stored: PolicyCreateIdempotencyRecord,
+    ) => "MATCH" | "MISMATCH" | "UNAVAILABLE",
+    reservationWaitMilliseconds: number,
+  ): Promise<PolicyCreateIdempotencyResult> {
+    const actor = actorContext(actorInput);
+    if (
+      !Number.isSafeInteger(reservationWaitMilliseconds) ||
+      reservationWaitMilliseconds < 1 ||
+      reservationWaitMilliseconds > 2_147_483_647
+    ) {
+      throw new PolicyManagementError("IDEMPOTENCY_UNAVAILABLE");
+    }
+
+    return this.dependencies.repository.transact(async (transaction) => {
+      await this.authorizeInTransaction(actor, "policy:create", transaction);
+      const prepared = prepareRequest();
+      const parsedInput = actionInput(prepared.input);
+      const idempotency = policyCreateIdempotencyTransaction(transaction);
+      const reservation =
+        await idempotency.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint: prepared.keyFingerprint,
+            requestDigest: prepared.requestDigest,
+            hmacKeyId: prepared.hmacKeyId,
+          },
+          reservationWaitMilliseconds,
+        );
+
+      if (reservation.status === "EXISTS") {
+        const stored = await idempotency.getPolicyCreateIdempotencyReservation(
+          prepared.keyFingerprint,
+        );
+        if (stored === undefined || stored.state !== "COMPLETED") {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        const verification = verifyDigest(prepared, stored);
+        if (verification === "UNAVAILABLE") {
+          throw new PolicyManagementError("IDEMPOTENCY_KEY_UNAVAILABLE");
+        }
+        if (verification !== "MATCH") {
+          throw new PolicyManagementError("IDEMPOTENCY_KEY_REUSED");
+        }
+
+        const reference = stored.policyReference;
+        if (
+          reference === undefined ||
+          reference.version !== 1 ||
+          !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(reference.policyId)
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        await this.authorizeInTransaction(
+          actor,
+          "policy:read",
+          transaction,
+          reference.policyId,
+        );
+        const record = await transaction.getVersion(
+          actor.tenantId,
+          reference.policyId,
+          reference.version,
+        );
+        if (
+          record === undefined ||
+          record.definition.tenantId !== actor.tenantId ||
+          record.definition.policyId !== reference.policyId ||
+          record.lifecycle.versionNumber !== reference.version
+        ) {
+          throw new PolicyManagementError("CORRUPT_RECORD");
+        }
+        return { outcome: "REPLAYED", record };
+      }
+
+      const { record, event } = this.createPolicyRecords(actor, parsedInput);
+      await transaction.createPolicy({ record, events: [event] });
+      await idempotency.completePolicyCreateIdempotencyReservation({
+        keyFingerprint: prepared.keyFingerprint,
+        policyId: record.definition.policyId,
+        policyVersion: 1,
+      });
+      return { outcome: "CREATED", record };
+    });
   }
 
   async updateDraft(
@@ -1209,6 +1266,106 @@ export class PolicyManagementService {
       throw error;
     }
   }
+
+  private createPolicyRecords(
+    actor: PolicyActorContext,
+    parsedInput: PolicyActionInput,
+  ): { record: PolicyVersionRecord; event: PolicyLifecycleEvent } {
+    const policyId = this.dependencies.policyIds.nextPolicyId();
+    policyTarget(policyId, 1);
+    const definition = safeDefinition({
+      schemaVersion: "1",
+      policyId,
+      policyVersion: "1",
+      tenantId: actor.tenantId,
+      ...parsedInput,
+    });
+    const now = timestamp(this.dependencies.clock);
+    const record = safeRecord({
+      definition,
+      lifecycle: {
+        state: "draft",
+        versionNumber: 1,
+        revision: 1,
+        createdBy: actor.actorId,
+        lastModifiedBy: actor.actorId,
+        createdAt: now,
+        lastModifiedAt: now,
+      },
+    });
+    const event = lifecycleEvent(
+      this.dependencies,
+      eventFields(
+        actor,
+        policyId,
+        1,
+        "POLICY_CREATED",
+        "CREATED",
+        "SUCCEEDED",
+        { revision: 1, aggregateRevision: 1 },
+      ),
+    );
+    return { record, event };
+  }
+
+  private async authorizeInTransaction(
+    actor: PolicyActorContext,
+    permission: PolicyPermission,
+    transaction: PolicyRepositoryTransaction,
+    policyId?: string,
+  ): Promise<void> {
+    try {
+      await this.dependencies.authorization.authorize(
+        actor,
+        {
+          permission,
+          tenantId: actor.tenantId,
+          ...(policyId === undefined ? {} : { policyId }),
+        },
+        transaction,
+      );
+    } catch (error) {
+      throw new PolicyManagementError(
+        error instanceof PolicyAuthorizationDenied
+          ? "AUTHORIZATION_DENIED"
+          : "AUTHORIZATION_UNAVAILABLE",
+      );
+    }
+  }
+}
+
+export type PreparedPolicyCreateIdempotencyRequest = {
+  input: unknown;
+  canonicalRequest: string;
+  keyFingerprint: string;
+  requestDigest: string;
+  hmacKeyId: string;
+};
+
+export type PolicyCreateIdempotencyResult = {
+  outcome: "CREATED" | "REPLAYED";
+  record: PolicyVersionRecord;
+};
+
+function policyCreateIdempotencyTransaction(
+  transaction: PolicyRepositoryTransaction,
+): PolicyRepositoryTransaction & PolicyCreateIdempotencyTransaction {
+  if (!isPolicyCreateIdempotencyTransaction(transaction)) {
+    throw new PolicyManagementError("IDEMPOTENCY_UNAVAILABLE");
+  }
+  return transaction;
+}
+
+function isPolicyCreateIdempotencyTransaction(
+  transaction: PolicyRepositoryTransaction,
+): transaction is PolicyRepositoryTransaction &
+  PolicyCreateIdempotencyTransaction {
+  const candidate = transaction as Partial<PolicyCreateIdempotencyTransaction>;
+  return (
+    typeof candidate.attemptPolicyCreateIdempotencyReservation === "function" &&
+    typeof candidate.getPolicyCreateIdempotencyReservation === "function" &&
+    typeof candidate.completePolicyCreateIdempotencyReservation === "function"
+  );
 }
 
 export type { PolicyDefinition };

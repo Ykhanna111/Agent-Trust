@@ -2,7 +2,8 @@
 
 - **Status:** Design specification; tenant policy collection listing,
   policy-summary detail, policy-version history and detail, and lifecycle-event
-  history reads implemented; policy mutation routes not implemented.
+  history reads implemented; policy creation implemented with durable
+  idempotency; other policy mutation routes remain unimplemented.
 - **Date:** 2026-11-30
 - **Roadmap:** Phase 1.6 — Protected Policy API & Tenant Provisioning Guardrails.
 
@@ -15,9 +16,10 @@ integration tests. The paginated version-history route and single-version read
 route are also implemented and covered by API tests and restricted-role
 PostgreSQL integration tests. The bounded lifecycle-event history route is
 implemented and covered by API tests and restricted-role PostgreSQL integration
-tests. Policy mutation routes and tenant-creation admission control remain
-unimplemented.
-Phase 1.6 is IN PROGRESS (Tasks 01–05 accepted); Phase 1.7 remains NOT STARTED.
+tests. policy creation with durable idempotency is implemented; other policy
+mutation routes and tenant-creation admission control remain unimplemented.
+Phase 1.6 and Phase 1 remain IN PROGRESS; Phase 1.7 is IN PROGRESS with
+acceptance blocked.
 The [Phase 1 plan](../roadmap/phase-1-security-core-plan.md) and
 [phase tracker](../roadmap/phase-tracker.md) remain authoritative for status
 and acceptance.
@@ -269,10 +271,9 @@ revisions are positive integers no greater than 2,147,483,647.
 
 Requests require `Content-Type: application/json`; unsupported media types
 return `415 UNSUPPORTED_MEDIA_TYPE`. Request objects are strict: unknown
-properties are rejected. The proposed policy API explicitly sets a 1 MiB
-request-body limit and returns `413` when exceeded; the current Fastify
-construction has no route-specific body-limit configuration, so this must be
-made explicit during implementation. Do not log request bodies, policy
+properties are rejected. The Fastify API enforces a 1 MiB request-body limit,
+and policy creation independently checks the raw UTF-8 bytes before parsing;
+oversized requests return `413`. Do not log request bodies, policy
 definitions, bearer tokens, or submitted secrets.
 
 Successful responses are JSON. Lifecycle records and events use the existing
@@ -430,15 +431,15 @@ current behavior.
 
 ### Create policy
 
-| Field                       | Contract                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Method and path             | `POST /v1/tenants/{tenantId}/policies`                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Authentication / permission | Verified identity with active tenant membership; `policy:create`.                                                                                                                                                                                                                                                                                                                                                                               |
-| Request                     | Strict `PolicyActionInputSchema`: `{ "name": string, "description"?: string, "rules": PolicyRule[] }`. Name is 1–256 characters, description at most 2,000 characters, and rules at most 1,000. Selector lists contain 1–256 labels of 1–256 characters. Require an `Idempotency-Key` header for this generated-ID create operation. Do not accept client-supplied policy ID, tenant ID, version, state, actor, role, or revision.              |
-| Service reuse               | `createPolicy(actor, input)`; existing ID/event providers generate IDs. The service derives tenant and creator from the trusted actor context and creates version 1 as a draft.                                                                                                                                                                                                                                                                 |
-| Success                     | `201`; `PolicyMutationResponse` with tenant/policy/version IDs, the full created draft record and lifecycle metadata, and `aggregateRevision: 1`. Once the proposed durable contract is implemented, a same-key/same-request replay returns `200` with `Idempotency-Replayed: true` and a stable resource reference, not the original response snapshot; follow it with an authorized GET. See [Durable API idempotency v1](idempotency-v1.md). |
-| Concurrency                 | No prior policy revision is required. Duplicate/generated-ID or persistence conflicts fail closed; do not retry as success.                                                                                                                                                                                                                                                                                                                     |
-| Errors / tenant behavior    | `400`, `401`, `403` for a verified active member lacking `policy:create`, `404` for absent/inactive membership, `409 IDEMPOTENCY_KEY_REUSED` if the key is replayed with a different request, `422` for invalid policy, `503` for unavailable auth/database. The path tenant scopes the actor context but is verified through current database membership in the transaction.                                                                   |
+| Field                       | Contract                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Method and path             | `POST /v1/tenants/{tenantId}/policies`                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Authentication / permission | Verified identity with active tenant membership; `policy:create`.                                                                                                                                                                                                                                                                                                                                                                                             |
+| Request                     | Strict `PolicyActionInputSchema`: `{ "name": string, "description"?: string, "rules": PolicyRule[] }`. Name is 1–256 characters, description at most 2,000 characters, and rules at most 1,000. Selector lists contain 1–256 labels of 1–256 characters. Require an `Idempotency-Key` header for this generated-ID create operation. Do not accept client-supplied policy ID, tenant ID, version, state, actor, role, or revision.                            |
+| Service reuse               | `createPolicyIdempotently(actor, prepareRequest, verifyDigest, waitMilliseconds)` reuses the service's policy IDs/events and the existing repository transaction. Trusted actor identity comes from the verified principal; the service creates version 1 as a draft.                                                                                                                                                                                         |
+| Success                     | First create returns `201` with the `PolicyMutationResponse`, `Location`, and aggregate revision 1. Authorized replay returns `200`, `Idempotency-Replayed: true`, and only `{ "reference": { "tenantId", "policyId", "versionNumber": 1 } }`; it does not return the original policy snapshot. Follow the reference with an authorized GET.                                                                                                                  |
+| Concurrency                 | PostgreSQL uniqueness serializes same-scope keys. The reservation statement uses the explicitly configured bounded wait `IDEMPOTENCY_RESERVATION_WAIT_MS`. No default is provided; absent/invalid configuration fails closed. A known reservation timeout returns `409 IDEMPOTENCY_REQUEST_IN_PROGRESS`; unrelated database failures return sanitized `503`. No automatic retries.                                                                            |
+| Errors / tenant behavior    | Missing, repeated, comma-combined, malformed or out-of-range keys return `400 INVALID_IDEMPOTENCY_KEY`; malformed/duplicate JSON and schema failures return `400 INVALID_REQUEST`; unauthorized or absent tenant access uses the current non-enumerating authorization response; same key/different digest returns `409 IDEMPOTENCY_KEY_REUSED`; oversized body returns `413`; missing historical HMAC key or persistence dependency returns sanitized `503`. |
 
 ### List policies for a tenant
 
@@ -456,8 +457,9 @@ current behavior.
 The implemented service and repository projection return `tenantId`,
 `policyId`, `aggregateRevision`, latest version number, and active version
 number without loading complete version history. The collection route is a
-read operation; policy creation and mutation operations in this specification
-remain proposed and are not implemented as HTTP routes.
+read operation. Policy creation is implemented as a protected HTTP route with
+durable idempotency; other policy mutation operations remain proposed and are
+not implemented as HTTP routes.
 
 Keyset cursors are positions, not authorization tokens or snapshot handles.
 They must be strictly validated (policy ID format, positive version number,
@@ -594,11 +596,10 @@ that requires a separately reviewed domain/event contract change.
 
 ## 4. Retry and idempotency contract
 
-The create-key behavior below is a design proposal, not current functionality.
-The proposed key format, canonical request digest, atomic persistence,
-concurrency, replay response, retention, and migration requirements are
-specified in [Durable API idempotency v1](idempotency-v1.md). No policy or
-tenant creation idempotency implementation currently exists.
+Policy creation now implements the key format, canonical request digest,
+atomic persistence, bounded concurrency, and reference-only replay specified
+in [Durable API idempotency v1](idempotency-v1.md). Other policy and tenant
+creation operations do not use idempotency; tenant creation remains excluded.
 
 Reads (`GET` summary, policy versions, lifecycle events, and paged lists) are
 idempotent with respect to state, though later reads can observe newer
@@ -630,16 +631,11 @@ proof that this request committed. The key-guarded create can be reconciled by
 replaying the same key and request once its durable idempotency behavior is
 implemented.
 
-The current policy service/repository has no idempotency key or deduplication
-contract. The required create-key behavior is therefore a proposed extension
-and blocks implementation of the protected create route until the persistence
-design is approved and implemented. The proposed durable outcome maps tenant,
-verified identity, key fingerprint, canonical request digest, and stable
-resource reference, committed atomically with policy creation and its
-lifecycle event. Its operation-specific PostgreSQL record, transaction,
-retention, locking, migration, and replay contract are specified in
-[Durable API idempotency v1](idempotency-v1.md); these are not existing
-capabilities.
+The protected policy-create route maps tenant, verified identity, key
+fingerprint, canonical request digest, and stable resource reference. The
+operation-specific PostgreSQL record commits atomically with the policy,
+initial version, and lifecycle event. Retention and operational sign-offs
+remain open as recorded in [Durable API idempotency v1](idempotency-v1.md).
 
 The underlying tenant repository operation generates a server-side tenant ID
 and has no idempotency contract; its HTTP route is currently hard-disabled.
@@ -671,6 +667,17 @@ Revocation therefore serializes with a policy operation according to which
 transaction obtains the locks first. API middleware may authenticate before
 the route handler, but it must not replace this current database authorization
 check.
+
+For policy creation, after bearer authentication and trusted actor construction,
+the transaction checks current `policy:create` membership before strict raw
+JSON parsing, schema validation, RFC 8785 canonicalization, key fingerprinting,
+and HMAC generation. It reserves the key, writes the policy/version/event,
+completes the reference-only outcome, and commits all writes together. Replay
+verifies the stored historical HMAC key and digest, rechecks `policy:read`
+authorization, and verifies the referenced tenant/policy/version before
+returning the reference. The configured wait is supplied by
+`IDEMPOTENCY_RESERVATION_WAIT_MS`; missing configuration fails closed, and
+there is no implicit timeout or transaction retry.
 
 For object routes, the service emits its existing authorization-failure event
 after an authorization denial/unavailability using a separate repository

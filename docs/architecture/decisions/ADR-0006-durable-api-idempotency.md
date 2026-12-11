@@ -1,16 +1,20 @@
 # ADR-0006: Durable idempotency for generated-ID API creation
 
 - **Status:** Accepted — initial policy-create-only architecture; Task 06.3
-  persistence implementation reported complete and pending independent
-  acceptance; end-to-end implementation and operational sign-offs pending
+  independent audit disposition is Accept with Follow-up; Task 06.4
+  independent audit disposition is Accept with Follow-up (2026-12-11), with
+  its LOW PostgreSQL 17 diagnostic-compatibility follow-up retained; Task 06.5
+  final integration evidence is complete with a recommendation of ACCEPT WITH
+  FOLLOW-UP; operational sign-offs remain pending
 - **Date:** 2026-11-30
 - **Product-owner approval:** 2026-12-05 (initial operation scope and
   architecture boundaries below)
 
 ## Context
 
-The proposed Phase 1.6 policy API includes policy creation with server-generated
-IDs; the policy creation route is not implemented.
+The Phase 1.6 policy API includes policy creation with server-generated IDs.
+The protected policy-create route is implemented with durable idempotency;
+other mutation routes remain unimplemented.
 The existing tenant API also creates server-generated tenant IDs. The current
 policy repository transaction atomically writes a policy aggregate, its first
 version, and lifecycle event. The current tenant repository transaction
@@ -75,9 +79,10 @@ The detailed proposed contracts, transaction behavior, replay authorization,
 logical record fields, operational alternatives, and verification plan are in
 [Durable API idempotency v1](../idempotency-v1.md).
 
-## Task 06.3 persistence implementation evidence
+## Task 06.3 persistence implementation evidence and audit disposition
 
-Task 06.3 is reported complete pending independent acceptance. Additive
+Task 06.3 implementation is reported complete; its independent audit
+disposition is **Accept with Follow-up**. Additive
 migration `0008_policy_create_idempotency.sql` adds the policy-create-only
 record with tenant/verified-identity scope, operation/version, unique key
 fingerprint, canonical request digest and HMAC key identifier,
@@ -92,10 +97,30 @@ The migration and repository were tested against isolated PostgreSQL 17;
 upgrade/checksum/repeat behavior, rollback, restricted-role grants, RLS
 isolation, constraints, and persistence/data-minimization checks. The test role
 is disposable test infrastructure, not approval of exact production grants.
-No HTTP create route, replay behavior, or complete concurrent transaction flow
-has been implemented. Tasks 06.4 and 06.5 remain not started; this evidence
-does not constitute independent acceptance or durable protection at an API
-endpoint.
+The audit follow-ups remain: direct assertions for exact named constraint
+mappings; a dedicated statement-timeout regression; engine-generated
+serialization/deadlock verification where a deterministic fixture is feasible;
+production database role/grant/inheritance review; HMAC secret custody and
+rotation; historical key retention; backup and recovery; monitoring and
+capacity; and load-tested reservation-wait configuration.
+
+## Task 06.4 implementation evidence
+
+The policy-create HTTP route uses the strict raw JSON parser, duplicate-key
+detection, canonicalization, key fingerprinting, and HMAC key ring. Current
+authorization, reservation, policy/version/event creation, outcome completion,
+and commit share one repository transaction. Replay checks the historical key,
+digest, current create/read authorization, and stored resource reference. The
+final Task 06.4 implementation-run validation passed on PostgreSQL 17.12:
+four diagnostic tests, 35 PostgreSQL integration tests with zero skipped, and
+161 full-suite tests with zero skipped across 16 files. Formatting, lint,
+typecheck, build, and diff checks passed. The independent reviewer separately
+reran 71 non-database tests across five files; these results are distinct from
+the implementation-run PostgreSQL evidence. The audit returned Accept with
+Follow-up on 2026-12-11; revalidation of the internal `ProcessInterrupts`
+diagnostic across PostgreSQL 17 minor versions and future image upgrades
+remains LOW follow-up. Synthetic SQLSTATE checks are not claimed as
+engine-generated deadlocks or serialization failures.
 
 ## Consequences
 
@@ -118,9 +143,10 @@ endpoint.
   unresolved. Security/operations review is required for secret custody,
   rotation and backup; database/platform review is required for exact role
   grants.
-- Until implementation and verification, the policy create route has no
-  durable idempotency protection. Tenant-create idempotency is deferred and
-  the tenant creation route remains hard-disabled under ADR-0005.
+- The policy-create route has durable idempotency implementation evidence and
+  its independent audit returned Accept with Follow-up. Tenant-create
+  idempotency is deferred and the tenant creation route remains hard-disabled
+  under ADR-0005.
 
 ## Alternatives considered
 
@@ -170,11 +196,10 @@ does not replace these specialist reviews or implementation evidence.
 - Tenant provisioning: tenant-create idempotency is explicitly deferred from
   this initial scope. Any future inclusion requires a separate product-owner
   decision and ADR update after ADR-0005 admission controls are approved.
-- Implementation/audit: Task 06.3 persistence implementation and real
-  PostgreSQL tests are reported complete; independent acceptance is pending.
-  Task 06.4 transaction/replay/concurrency integration and Task 06.5
-  comprehensive testing/acceptance remain outstanding. The independent
-  Task 06.2 final acceptance remains a separate required gate.
+- Implementation/audit: Task 06.3 and Task 06.4 are Accept with Follow-up.
+  Task 06.5 final integration evidence is complete with a recommendation of
+  ACCEPT WITH FOLLOW-UP. The independent Task 06.2 final acceptance remains a
+  separate required gate.
 
 ## References
 

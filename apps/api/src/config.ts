@@ -12,6 +12,12 @@ import {
 const EnvironmentSchema = z.object({
   API_HOST: z.string().min(1).default("127.0.0.1"),
   API_PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+  IDEMPOTENCY_RESERVATION_WAIT_MS: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .transform(Number)
+    .pipe(z.number().int().min(1).max(2_147_483_647))
+    .optional(),
 });
 
 export type AppConfig = {
@@ -19,12 +25,13 @@ export type AppConfig = {
   port: number;
   authentication?: AuthenticationConfig;
   hmacKeyRing?: HmacKeyRing;
+  idempotencyReservationWaitMilliseconds?: number;
 };
 
 export class ConfigurationError extends Error {
   constructor() {
     super(
-      "Invalid API configuration. Check API_HOST, API_PORT, and NODE_ENV; also check HMAC_CURRENT_KEY_ID and HMAC_KEYS_JSON when HMAC is configured.",
+      "Invalid API configuration. Check API_HOST, API_PORT, and NODE_ENV; also check IDEMPOTENCY_RESERVATION_WAIT_MS and HMAC_CURRENT_KEY_ID/HMAC_KEYS_JSON when configured.",
     );
     this.name = "ConfigurationError";
   }
@@ -70,5 +77,11 @@ export function loadConfig(
     port: parsed.data.API_PORT,
     ...(authentication === undefined ? {} : { authentication }),
     ...(hmacKeyRing === undefined ? {} : { hmacKeyRing }),
+    ...(parsed.data.IDEMPOTENCY_RESERVATION_WAIT_MS === undefined
+      ? {}
+      : {
+          idempotencyReservationWaitMilliseconds:
+            parsed.data.IDEMPOTENCY_RESERVATION_WAIT_MS,
+        }),
   };
 }

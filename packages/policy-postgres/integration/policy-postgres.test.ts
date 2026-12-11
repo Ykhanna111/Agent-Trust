@@ -17,6 +17,7 @@ import {
   createPolicyActorContext,
   MembershipPolicyAuthorization,
   type ExternalIdentity,
+  type VerifiedPrincipal,
 } from "@agenttrust/identity";
 import {
   createIdentityAuthenticator,
@@ -25,7 +26,7 @@ import {
 import { buildApp } from "../../../apps/api/src/app.js";
 import { createHmacKeyRing } from "../../../apps/api/src/hmac-key-ring.js";
 import { fingerprintIdempotencyKey } from "../../../apps/api/src/idempotency.js";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import {
   createPolicyPostgresRepository,
   createPolicyPostgresIdentityRepository,
@@ -109,6 +110,40 @@ function newService(
     eventIds: { nextEventId: eventId },
     clock: { now },
   });
+}
+
+function newMembershipService(repo = repository!): PolicyManagementService {
+  return new PolicyManagementService({
+    repository: repo,
+    authorization: new MembershipPolicyAuthorization(),
+    policyIds: { nextPolicyId: () => `policy-${randomUUID()}` },
+    eventIds: { nextEventId: () => `event-${randomUUID()}` },
+    clock: { now: () => new Date() },
+  });
+}
+
+function policyCreateApiApp(
+  principal: VerifiedPrincipal,
+  service: PolicyManagementService,
+  keyRing: ReturnType<typeof createHmacKeyRing>,
+  reservationWaitMilliseconds = 1_000,
+) {
+  return buildApp(
+    { logger: false },
+    {
+      identityAuthenticator: {
+        async authenticateAuthorizationHeader(value) {
+          if (value !== "Bearer integration-token") {
+            throw new AuthenticationRejected();
+          }
+          return principal;
+        },
+      },
+      hmacKeyRing: keyRing,
+      idempotencyReservationWaitMilliseconds: reservationWaitMilliseconds,
+      policyManagementService: service,
+    },
+  );
 }
 
 function externalIdentity(
@@ -1383,11 +1418,14 @@ integrationSuite("PostgreSQL policy repository", () => {
       );
       expect(membership?.role).toBe("owner");
       expect(
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        }),
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        ),
       ).toEqual({ status: "RESERVED" });
       expect(
         await transaction.getPolicyCreateIdempotencyReservation(keyFingerprint),
@@ -1415,11 +1453,14 @@ integrationSuite("PostgreSQL policy repository", () => {
         tenantId,
       );
       expect(
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        }),
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        ),
       ).toEqual({ status: "EXISTS" });
       expect(
         await transaction.getPolicyCreateIdempotencyReservation(keyFingerprint),
@@ -1489,11 +1530,14 @@ integrationSuite("PostgreSQL policy repository", () => {
           principal.identityId,
           tenantId,
         );
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint: rolledBackFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        });
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint: rolledBackFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        );
         throw new PolicyAuthorizationDenied();
       }),
     ).rejects.toBeInstanceOf(PolicyAuthorizationDenied);
@@ -1518,11 +1562,14 @@ integrationSuite("PostgreSQL policy repository", () => {
           principal.identityId,
           tenantId,
         );
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint: incompleteFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        });
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint: incompleteFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        );
       }),
     ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
     await expect(
@@ -1536,6 +1583,1138 @@ integrationSuite("PostgreSQL policy repository", () => {
         );
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("creates, replays, and serializes concurrent policy creates in PostgreSQL", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-api",
+      keys: [
+        {
+          id: "task064-api",
+          secret: Buffer.alloc(32, 64).toString("base64url"),
+        },
+      ],
+    });
+    const service = newMembershipService();
+    const app = policyCreateApiApp(principal, service, keyRing);
+    openApiApps.push(app);
+    const url = `/v1/tenants/${tenantId}/policies`;
+    const send = (key: string, payload: string) =>
+      app.inject({
+        method: "POST",
+        url,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        payload,
+      });
+
+    const rawKey = `task064-${randomUUID()}`;
+    const firstCommand = policyInput("Atomic create");
+    const created = await send(rawKey, JSON.stringify(firstCommand));
+    expect(created.statusCode).toBe(201);
+    expect(created.headers.location).toMatch(
+      new RegExp(`^/v1/tenants/${tenantId}/policies/[^/]+/versions/1$`),
+    );
+    const reference = created.json().policyId;
+    const replay = await send(
+      rawKey,
+      JSON.stringify({
+        rules: firstCommand.rules,
+        name: firstCommand.name,
+      }),
+    );
+    expect(replay.statusCode).toBe(200);
+    expect(replay.headers["idempotency-replayed"]).toBe("true");
+    expect(replay.json()).toEqual({
+      reference: {
+        tenantId,
+        policyId: reference,
+        versionNumber: 1,
+      },
+    });
+    expect(replay.body).not.toContain("Atomic create");
+
+    const mismatch = await send(
+      rawKey,
+      '{"name":"Changed command","rules":[]}',
+    );
+    expect(mismatch.statusCode).toBe(409);
+    expect(mismatch.json().error.code).toBe("IDEMPOTENCY_KEY_REUSED");
+    expect(mismatch.body).not.toContain(reference);
+
+    const concurrentKey = `task064-${randomUUID()}`;
+    const concurrentBody = JSON.stringify(policyInput("Many identical"));
+    const identical = await Promise.all(
+      Array.from({ length: 8 }, () => send(concurrentKey, concurrentBody)),
+    );
+    expect(
+      identical.filter((response) => response.statusCode === 201),
+    ).toHaveLength(1);
+    expect(
+      identical.filter((response) => response.statusCode === 200),
+    ).toHaveLength(7);
+
+    const differingKey = `task064-${randomUUID()}`;
+    const differing = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        send(
+          differingKey,
+          JSON.stringify(
+            policyInput(
+              index % 2 === 0 ? "Concurrent left" : "Concurrent right",
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(
+      differing.filter((response) => response.statusCode === 201),
+    ).toHaveLength(1);
+    expect(
+      differing.filter((response) => response.statusCode === 409),
+    ).toHaveLength(4);
+    expect(
+      differing.filter((response) => response.statusCode === 200),
+    ).toHaveLength(3);
+
+    const finalState = await migrationPool!.query<{
+      policies: string;
+      versions: string;
+      events: string;
+      completed: string;
+      pending: string;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+         (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+         (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND identity_id = $2 AND state = 'COMPLETED') AS completed,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND identity_id = $2 AND state = 'PENDING') AS pending`,
+      [tenantId, principal.identityId],
+    );
+    expect(finalState.rows[0]).toEqual({
+      policies: "3",
+      versions: "3",
+      events: "3",
+      completed: "3",
+      pending: "0",
+    });
+  });
+
+  it("enforces policy-create authorization for every tenant role through Fastify", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const roles = [
+      "owner",
+      "admin",
+      "policy_manager",
+      "developer",
+      "auditor",
+      "viewer",
+    ] as const;
+    const principals = await Promise.all(
+      roles.map(() =>
+        identityRepository!.resolveVerifiedExternalIdentity(externalIdentity()),
+      ),
+    );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    for (const [index, role] of roles.entries()) {
+      await migrationPool!.query(
+        `INSERT INTO tenant_memberships
+          (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', 1, now(), now())`,
+        [tenantId, principals[index]!.identityId, role],
+      );
+    }
+
+    const principalByToken = new Map(
+      principals.map((principal, index) => [
+        `Bearer role-${roles[index]}`,
+        principal,
+      ]),
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task065-role-matrix",
+      keys: [
+        {
+          id: "task065-role-matrix",
+          secret: Buffer.alloc(32, 75).toString("base64url"),
+        },
+      ],
+    });
+    const app = buildApp(
+      { logger: false },
+      {
+        identityAuthenticator: {
+          async authenticateAuthorizationHeader(value) {
+            const principal = principalByToken.get(value ?? "");
+            if (principal === undefined) {
+              throw new AuthenticationRejected();
+            }
+            return principal;
+          },
+        },
+        hmacKeyRing: keyRing,
+        idempotencyReservationWaitMilliseconds: 1_000,
+        policyManagementService: newMembershipService(),
+      },
+    );
+    openApiApps.push(app);
+
+    const createdPolicyIds: string[] = [];
+    for (const [index, role] of roles.entries()) {
+      const response = await app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: `Bearer role-${role}`,
+          "content-type": "application/json",
+          "idempotency-key": `task065-${randomUUID()}`,
+        },
+        payload: JSON.stringify(policyInput(`Role matrix ${role}`)),
+      });
+      if (role === "auditor" || role === "viewer") {
+        expect(response.statusCode).toBe(404);
+        expect(response.json().error.code).toBe("RESOURCE_NOT_FOUND");
+        expect(response.body).not.toContain(`Role matrix ${role}`);
+      } else {
+        expect(response.statusCode).toBe(201);
+        createdPolicyIds.push(response.json().policyId as string);
+      }
+
+      const read = await app.inject({
+        method: "GET",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: { authorization: `Bearer role-${roles[index]}` },
+      });
+      expect(read.statusCode).toBe(200);
+      expect(
+        (read.json().items as Array<{ policyId: string }>).map(
+          (item) => item.policyId,
+        ),
+      ).toEqual([...createdPolicyIds].sort());
+    }
+
+    const persisted = await migrationPool!.query<{
+      policies: string;
+      versions: string;
+      events: string;
+      completed: string;
+      pending: string;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+         (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+         (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND state = 'COMPLETED') AS completed,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND state = 'PENDING') AS pending`,
+      [tenantId],
+    );
+    expect(persisted.rows[0]).toEqual({
+      policies: "4",
+      versions: "4",
+      events: "4",
+      completed: "4",
+      pending: "0",
+    });
+  });
+
+  it("maps semantic policy rejection safely and rolls back its reservation", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task065-semantic-validation",
+      keys: [
+        {
+          id: "task065-semantic-validation",
+          secret: Buffer.alloc(32, 76).toString("base64url"),
+        },
+      ],
+    });
+    const app = policyCreateApiApp(principal, newMembershipService(), keyRing);
+    openApiApps.push(app);
+    const rawKey = `task065-${randomUUID()}`;
+    const fingerprint = fingerprintIdempotencyKey(rawKey);
+    const response = await app.inject({
+      method: "POST",
+      url: `/v1/tenants/${tenantId}/policies`,
+      headers: {
+        authorization: "Bearer integration-token",
+        "content-type": "application/json",
+        "idempotency-key": rawKey,
+      },
+      payload: JSON.stringify({
+        name: "Semantic validation canary",
+        rules: [
+          {
+            ruleId: "unrestricted-allow",
+            effect: "ALLOW",
+            priority: 1,
+            match: {},
+          },
+        ],
+      }),
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error).toEqual({
+      code: "INVALID_POLICY",
+      message: "Policy definition is invalid.",
+    });
+    expect(response.body).not.toContain("Semantic validation canary");
+    expect(response.body).not.toContain(rawKey);
+
+    const persisted = await migrationPool!.query<{
+      policies: string;
+      versions: string;
+      events: string;
+      reservations: string;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+         (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+         (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND identity_id = $2 AND key_fingerprint = $3) AS reservations`,
+      [tenantId, principal.identityId, fingerprint],
+    );
+    expect(persisted.rows[0]).toEqual({
+      policies: "0",
+      versions: "0",
+      events: "0",
+      reservations: "0",
+    });
+  });
+
+  it("returns bounded in-progress conflicts and allows a waiter after rollback", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+
+    const lockHolder = new Client({ connectionString: migrationUrl! });
+    const lockWaiter = new Client({ connectionString: migrationUrl! });
+    try {
+      await Promise.all([lockHolder.connect(), lockWaiter.connect()]);
+      await lockHolder.query("BEGIN");
+      await lockHolder.query(
+        "LOCK TABLE policy_create_idempotency IN ACCESS EXCLUSIVE MODE",
+      );
+      await lockWaiter.query("BEGIN");
+      await lockWaiter.query("SET LOCAL lock_timeout = '60ms'");
+      let timeoutError: unknown;
+      try {
+        await lockWaiter.query(
+          "INSERT INTO policy_create_idempotency DEFAULT VALUES",
+        );
+      } catch (error) {
+        timeoutError = error;
+      }
+      expect(timeoutError).toMatchObject({
+        code: "55P03",
+        routine: "ProcessInterrupts",
+        severity: "ERROR",
+      });
+      await lockWaiter.query("ROLLBACK");
+      await lockHolder.query("ROLLBACK");
+      const usable = await lockWaiter.query<{ ready: number }>(
+        "SELECT 1 AS ready",
+      );
+      expect(usable.rows[0]?.ready).toBe(1);
+    } finally {
+      await Promise.allSettled([lockHolder.end(), lockWaiter.end()]);
+    }
+
+    const triggerSuffix = randomUUID().replaceAll("-", "");
+    const triggerFunction = `task064_slow_policy_${triggerSuffix}`;
+    const triggerName = `task064_slow_policy_${triggerSuffix}`;
+    await migrationPool!.query(`
+      CREATE FUNCTION ${triggerFunction}() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      BEGIN
+        IF NEW.tenant_id = '${tenantId}' THEN
+          PERFORM pg_sleep(0.35);
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await migrationPool!.query(
+      `CREATE TRIGGER ${triggerName} BEFORE INSERT ON policies
+       FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-wait",
+      keys: [
+        {
+          id: "task064-wait",
+          secret: Buffer.alloc(32, 65).toString("base64url"),
+        },
+      ],
+    });
+    const app = policyCreateApiApp(
+      principal,
+      newMembershipService(),
+      keyRing,
+      60,
+    );
+    openApiApps.push(app);
+    const key = `task064-${randomUUID()}`;
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        payload: JSON.stringify(policyInput("Wait boundary")),
+      });
+    try {
+      const winner = send();
+      const insertStartedAt = Date.now();
+      let policyInsertObserved = false;
+      while (Date.now() - insertStartedAt < 5_000) {
+        const activity = await migrationPool!.query<{ active: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+             WHERE application_name = 'agenttrust-policy-management'
+               AND state = 'active'
+               AND query LIKE 'INSERT INTO policies%'
+           ) AS active`,
+        );
+        if (activity.rows[0]?.active) {
+          policyInsertObserved = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(policyInsertObserved).toBe(true);
+      const bounded = await send();
+      expect(bounded.statusCode).toBe(409);
+      expect(bounded.json().error.code).toBe("IDEMPOTENCY_REQUEST_IN_PROGRESS");
+      const committed = await winner;
+      expect(committed.statusCode).toBe(201);
+      const replay = await send();
+      expect(replay.statusCode).toBe(200);
+      expect(replay.headers["idempotency-replayed"]).toBe("true");
+
+      const policyCount = await migrationPool!.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM policy_create_idempotency
+         WHERE tenant_id = $1 AND identity_id = $2 AND state = 'COMPLETED'`,
+        [tenantId, principal.identityId],
+      );
+      expect(policyCount.rows[0]?.count).toBe("1");
+    } finally {
+      await migrationPool!.query(`DROP TRIGGER ${triggerName} ON policies`);
+      await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+    }
+  });
+
+  it("does not classify trigger-raised SQLSTATE 55P03 as a timeout", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerFunction = `task064_55p03_${suffix}`;
+    const triggerName = `task064_55p03_${suffix}`;
+    await migrationPool!.query(`
+      CREATE FUNCTION ${triggerFunction}() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      BEGIN
+        IF NEW.tenant_id = '${tenantId}' THEN
+          RAISE SQLSTATE '55P03' USING MESSAGE = 'localized lock wait message';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await migrationPool!.query(
+      `CREATE TRIGGER ${triggerName} BEFORE INSERT ON policy_create_idempotency
+       FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+    );
+
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-localized-timeout",
+      keys: [
+        {
+          id: "task064-localized-timeout",
+          secret: Buffer.alloc(32, 73).toString("base64url"),
+        },
+      ],
+    });
+    const policyBody = policyInput();
+    const digest = keyRing.generateDigest(
+      JSON.stringify(policyBody),
+      "policy.create.v1",
+    );
+    const rawKey = `task064-${randomUUID()}`;
+    const keyFingerprint = fingerprintIdempotencyKey(rawKey);
+
+    try {
+      let triggerError: unknown;
+      try {
+        await migrationPool!.query(
+          `INSERT INTO policy_create_idempotency (
+             tenant_id, identity_id, operation, operation_version,
+             key_fingerprint, request_digest, hmac_key_id, state
+           ) VALUES ($1, $2, 'policy.create', 1, $3, $4, $5, 'PENDING')`,
+          [
+            tenantId,
+            principal.identityId,
+            keyFingerprint,
+            digest.digest,
+            digest.keyId,
+          ],
+        );
+      } catch (error) {
+        triggerError = error;
+      }
+      expect(triggerError).toMatchObject({
+        code: "55P03",
+        routine: "exec_stmt_raise",
+        severity: "ERROR",
+      });
+      const app = policyCreateApiApp(
+        principal,
+        newMembershipService(),
+        keyRing,
+        1_000,
+      );
+      openApiApps.push(app);
+      const response = await app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": rawKey,
+        },
+        payload: JSON.stringify(policyBody),
+      });
+      expect(response.statusCode).toBe(503);
+      expect(response.json().error.code).toBe("SERVICE_UNAVAILABLE");
+      expect(response.body).not.toContain("localized lock wait message");
+    } finally {
+      await migrationPool!.query(
+        `DROP TRIGGER ${triggerName} ON policy_create_idempotency`,
+      );
+      await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+    }
+
+    const remaining = await migrationPool!.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM policy_create_idempotency
+       WHERE tenant_id = $1 AND identity_id = $2 AND key_fingerprint = $3`,
+      [tenantId, principal.identityId, keyFingerprint],
+    );
+    expect(remaining.rows[0]?.count).toBe("0");
+
+    const retryApp = openApiApps.at(-1)!;
+    const retry = await retryApp.inject({
+      method: "POST",
+      url: `/v1/tenants/${tenantId}/policies`,
+      headers: {
+        authorization: "Bearer integration-token",
+        "content-type": "application/json",
+        "idempotency-key": rawKey,
+      },
+      payload: JSON.stringify(policyBody),
+    });
+    expect(retry.statusCode).toBe(201);
+  });
+
+  it("allows an independent waiter to create after the reservation winner rolls back", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const suffix = randomUUID().replaceAll("-", "");
+    const sequenceName = `task064_rollback_${suffix}`;
+    const triggerFunction = `task064_rollback_${suffix}`;
+    const triggerName = `task064_rollback_${suffix}`;
+    await migrationPool!.query(`CREATE SEQUENCE ${sequenceName}`);
+    await migrationPool!.query(`
+      CREATE FUNCTION ${triggerFunction}() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+      BEGIN
+        IF NEW.tenant_id = '${tenantId}' AND nextval('${sequenceName}') = 1 THEN
+          PERFORM pg_sleep(1.0);
+          RAISE EXCEPTION 'injected first-writer failure'
+            USING ERRCODE = 'P0001';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await migrationPool!.query(
+      `CREATE TRIGGER ${triggerName} BEFORE INSERT ON policy_lifecycle_events
+       FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-winner-rollback",
+      keys: [
+        {
+          id: "task064-winner-rollback",
+          secret: Buffer.alloc(32, 69).toString("base64url"),
+        },
+      ],
+    });
+    const app = policyCreateApiApp(
+      principal,
+      newMembershipService(),
+      keyRing,
+      1_000,
+    );
+    openApiApps.push(app);
+    const key = `task064-${randomUUID()}`;
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        payload: JSON.stringify(policyInput("Wait after rollback")),
+      });
+    try {
+      const firstWriter = send();
+      const insertStartedAt = Date.now();
+      let eventInsertObserved = false;
+      while (Date.now() - insertStartedAt < 5_000) {
+        const activity = await migrationPool!.query<{ active: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_stat_activity
+             WHERE application_name = 'agenttrust-policy-management'
+               AND state = 'active'
+               AND query LIKE 'INSERT INTO policy_lifecycle_events%'
+           ) AS active`,
+        );
+        if (activity.rows[0]?.active) {
+          eventInsertObserved = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      if (!eventInsertObserved) {
+        const earlyResponse = await firstWriter;
+        throw new Error(
+          `First create completed before the lifecycle trigger was observed (${earlyResponse.statusCode}).`,
+        );
+      }
+      const waitingWriter = send();
+      const [rolledBack, committed] = await Promise.all([
+        firstWriter,
+        waitingWriter,
+      ]);
+      expect(rolledBack.statusCode).toBe(503);
+      expect(rolledBack.body).not.toContain("injected first-writer failure");
+      expect(committed.statusCode).toBe(201);
+      const state = await migrationPool!.query<{
+        policies: string;
+        versions: string;
+        events: string;
+        completed: string;
+        pending: string;
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+           (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+           (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+           (SELECT count(*)::text FROM policy_create_idempotency
+            WHERE tenant_id = $1 AND identity_id = $2 AND state = 'COMPLETED') AS completed,
+           (SELECT count(*)::text FROM policy_create_idempotency
+            WHERE tenant_id = $1 AND identity_id = $2 AND state = 'PENDING') AS pending`,
+        [tenantId, principal.identityId],
+      );
+      expect(state.rows[0]).toEqual({
+        policies: "1",
+        versions: "1",
+        events: "1",
+        completed: "1",
+        pending: "0",
+      });
+    } finally {
+      await migrationPool!.query(
+        `DROP TRIGGER ${triggerName} ON policy_lifecycle_events`,
+      );
+      await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+      await migrationPool!.query(`DROP SEQUENCE ${sequenceName}`);
+    }
+  }, 15_000);
+
+  it("rolls back each create write when PostgreSQL rejects that stage", async () => {
+    const failureStages = [
+      { table: "policies", operation: "INSERT" },
+      { table: "policy_versions", operation: "INSERT" },
+      { table: "policy_lifecycle_events", operation: "INSERT" },
+      { table: "policy_create_idempotency", operation: "UPDATE" },
+    ] as const;
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-failures",
+      keys: [
+        {
+          id: "task064-failures",
+          secret: Buffer.alloc(32, 66).toString("base64url"),
+        },
+      ],
+    });
+
+    for (const stage of failureStages) {
+      const tenantId = `tenant-${randomUUID()}`;
+      const principal =
+        await identityRepository!.resolveVerifiedExternalIdentity(
+          externalIdentity(),
+        );
+      await migrationPool!.query(
+        "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+        [tenantId],
+      );
+      await migrationPool!.query(
+        `INSERT INTO tenant_memberships
+          (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+         VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+        [tenantId, principal.identityId],
+      );
+      const suffix = randomUUID().replaceAll("-", "");
+      const triggerFunction = `task064_fail_${suffix}`;
+      const triggerName = `task064_fail_${suffix}`;
+      await migrationPool!.query(`
+        CREATE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.tenant_id = '${tenantId}' THEN
+            RAISE EXCEPTION 'injected database failure'
+              USING ERRCODE = 'P0001';
+          END IF;
+          RETURN NEW;
+        END
+        $$
+      `);
+      await migrationPool!.query(
+        `CREATE TRIGGER ${triggerName} BEFORE ${stage.operation} ON ${stage.table}
+         FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+      );
+      const app = policyCreateApiApp(
+        principal,
+        newMembershipService(),
+        keyRing,
+      );
+      openApiApps.push(app);
+      try {
+        const response = await app.inject({
+          method: "POST",
+          url: `/v1/tenants/${tenantId}/policies`,
+          headers: {
+            authorization: "Bearer integration-token",
+            "content-type": "application/json",
+            "idempotency-key": `task064-${randomUUID()}`,
+          },
+          payload: JSON.stringify(policyInput(`Failure at ${stage.table}`)),
+        });
+        expect(response.statusCode).toBe(503);
+        expect(response.body).not.toContain("injected database failure");
+        const state = await migrationPool!.query<{
+          policies: string;
+          versions: string;
+          events: string;
+          records: string;
+        }>(
+          `SELECT
+             (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+             (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+             (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+             (SELECT count(*)::text FROM policy_create_idempotency
+              WHERE tenant_id = $1 AND identity_id = $2) AS records`,
+          [tenantId, principal.identityId],
+        );
+        expect(state.rows[0]).toEqual({
+          policies: "0",
+          versions: "0",
+          events: "0",
+          records: "0",
+        });
+      } finally {
+        await migrationPool!.query(
+          `DROP TRIGGER ${triggerName} ON ${stage.table}`,
+        );
+        await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+      }
+    }
+  });
+
+  it("fails closed and rolls back when PostgreSQL terminates the active create connection", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerFunction = `task064_disconnect_${suffix}`;
+    const triggerName = `task064_disconnect_${suffix}`;
+    await migrationPool!.query(`
+      CREATE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.tenant_id = '${tenantId}' THEN
+          PERFORM pg_sleep(10);
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await migrationPool!.query(
+      `CREATE TRIGGER ${triggerName} BEFORE INSERT ON policies
+       FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}()`,
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-disconnect",
+      keys: [
+        {
+          id: "task064-disconnect",
+          secret: Buffer.alloc(32, 70).toString("base64url"),
+        },
+      ],
+    });
+    const app = policyCreateApiApp(principal, newMembershipService(), keyRing);
+    openApiApps.push(app);
+    try {
+      const request = app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": `task064-${randomUUID()}`,
+        },
+        payload: JSON.stringify(policyInput("Connection loss")),
+      });
+      const queryStartedAt = Date.now();
+      let backendPid: number | undefined;
+      while (Date.now() - queryStartedAt < 5_000) {
+        const activity = await migrationPool!.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = 'agenttrust-policy-management'
+             AND state = 'active'
+             AND query LIKE 'INSERT INTO policies%'
+           LIMIT 1`,
+        );
+        backendPid = activity.rows[0]?.pid;
+        if (backendPid !== undefined) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(backendPid).toBeDefined();
+      const terminated = await migrationPool!.query<{ terminated: boolean }>(
+        "SELECT pg_terminate_backend($1) AS terminated",
+        [backendPid],
+      );
+      expect(terminated.rows[0]?.terminated).toBe(true);
+      const response = await request;
+      expect(response.statusCode).toBe(503);
+      expect(response.body).not.toContain("Connection loss");
+      const state = await migrationPool!.query<{
+        policies: string;
+        versions: string;
+        events: string;
+        records: string;
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+           (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+           (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+           (SELECT count(*)::text FROM policy_create_idempotency
+            WHERE tenant_id = $1 AND identity_id = $2) AS records`,
+        [tenantId, principal.identityId],
+      );
+      expect(state.rows[0]).toEqual({
+        policies: "0",
+        versions: "0",
+        events: "0",
+        records: "0",
+      });
+    } finally {
+      await migrationPool!.query(`DROP TRIGGER ${triggerName} ON policies`);
+      await migrationPool!.query(`DROP FUNCTION ${triggerFunction}()`);
+    }
+  });
+
+  it("rechecks replay authorization and fails closed for unavailable historical HMAC keys", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const otherTenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      `INSERT INTO tenants (tenant_id, status)
+       VALUES ($1, 'active'), ($2, 'active')`,
+      [tenantId, otherTenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'developer', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const originalRing = createHmacKeyRing({
+      currentKeyId: "task064-historical",
+      keys: [
+        {
+          id: "task064-historical",
+          secret: Buffer.alloc(32, 67).toString("base64url"),
+        },
+      ],
+    });
+    const service = newMembershipService();
+    const originalApp = policyCreateApiApp(principal, service, originalRing);
+    openApiApps.push(originalApp);
+    const key = `task064-${randomUUID()}`;
+    const request = (
+      app: ReturnType<typeof buildApp>,
+      tenant: string,
+      idempotencyKey: string,
+    ) =>
+      app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenant}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": idempotencyKey,
+        },
+        payload: JSON.stringify(policyInput("Developer policy")),
+      });
+
+    const created = await request(originalApp, tenantId, key);
+    expect(created.statusCode).toBe(201);
+    expect((await request(originalApp, tenantId, key)).statusCode).toBe(200);
+    const crossTenant = await request(originalApp, otherTenantId, key);
+    expect(crossTenant.statusCode).toBe(404);
+    expect(crossTenant.body).not.toContain(created.json().policyId);
+
+    const unavailableRing = createHmacKeyRing({
+      currentKeyId: "task064-current",
+      keys: [
+        {
+          id: "task064-current",
+          secret: Buffer.alloc(32, 68).toString("base64url"),
+        },
+      ],
+    });
+    const unavailableApp = policyCreateApiApp(
+      principal,
+      service,
+      unavailableRing,
+    );
+    openApiApps.push(unavailableApp);
+    const missingHistorical = await request(unavailableApp, tenantId, key);
+    expect(missingHistorical.statusCode).toBe(503);
+    expect(missingHistorical.body).not.toContain(created.json().policyId);
+
+    await migrationPool!.query(
+      `UPDATE tenant_memberships
+       SET role = 'auditor', revision = revision + 1, updated_at = now()
+       WHERE tenant_id = $1 AND identity_id = $2`,
+      [tenantId, principal.identityId],
+    );
+    const revokedPermission = await request(originalApp, tenantId, key);
+    expect(revokedPermission.statusCode).toBe(404);
+    expect(revokedPermission.body).not.toContain(created.json().policyId);
+    const deniedCreate = await request(
+      originalApp,
+      tenantId,
+      `task064-${randomUUID()}`,
+    );
+    expect(deniedCreate.statusCode).toBe(404);
+
+    await migrationPool!.query(
+      `UPDATE tenant_memberships
+       SET status = 'revoked', revision = revision + 1, updated_at = now()
+       WHERE tenant_id = $1 AND identity_id = $2`,
+      [tenantId, principal.identityId],
+    );
+    const revokedReplay = await request(originalApp, tenantId, key);
+    expect(revokedReplay.statusCode).toBe(404);
+    const finalRows = await migrationPool!.query<{
+      policies: string;
+      versions: string;
+      events: string;
+      completed: string;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM policies WHERE tenant_id = $1) AS policies,
+         (SELECT count(*)::text FROM policy_versions WHERE tenant_id = $1) AS versions,
+         (SELECT count(*)::text FROM policy_lifecycle_events WHERE tenant_id = $1) AS events,
+         (SELECT count(*)::text FROM policy_create_idempotency
+          WHERE tenant_id = $1 AND identity_id = $2 AND state = 'COMPLETED') AS completed`,
+      [tenantId, principal.identityId],
+    );
+    expect(finalRows.rows[0]).toEqual({
+      policies: "1",
+      versions: "1",
+      events: "1",
+      completed: "1",
+    });
+  });
+
+  it("does not disclose a stale resource reference during replay", async () => {
+    const tenantId = `tenant-${randomUUID()}`;
+    const principal =
+      await identityRepository!.resolveVerifiedExternalIdentity(
+        externalIdentity(),
+      );
+    await migrationPool!.query(
+      "INSERT INTO tenants (tenant_id, status) VALUES ($1, 'active')",
+      [tenantId],
+    );
+    await migrationPool!.query(
+      `INSERT INTO tenant_memberships
+        (tenant_id, identity_id, role, status, revision, created_at, updated_at)
+       VALUES ($1, $2, 'owner', 'active', 1, now(), now())`,
+      [tenantId, principal.identityId],
+    );
+    const keyRing = createHmacKeyRing({
+      currentKeyId: "task064-stale-reference",
+      keys: [
+        {
+          id: "task064-stale-reference",
+          secret: Buffer.alloc(32, 71).toString("base64url"),
+        },
+      ],
+    });
+    const app = policyCreateApiApp(principal, newMembershipService(), keyRing);
+    openApiApps.push(app);
+    const key = `task064-${randomUUID()}`;
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: `/v1/tenants/${tenantId}/policies`,
+        headers: {
+          authorization: "Bearer integration-token",
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        payload: JSON.stringify(policyInput("Stale reference policy")),
+      });
+    const created = await send();
+    expect(created.statusCode).toBe(201);
+    const policyId = created.json().policyId as string;
+    const stalePolicyId = `policy-stale-${randomUUID()}`;
+    try {
+      await migrationPool!.query(
+        "ALTER TABLE policy_create_idempotency DISABLE TRIGGER ALL",
+      );
+      await migrationPool!.query(
+        `UPDATE policy_create_idempotency
+         SET policy_id = $1
+         WHERE tenant_id = $2 AND identity_id = $3 AND state = 'COMPLETED'`,
+        [stalePolicyId, tenantId, principal.identityId],
+      );
+      await migrationPool!.query(
+        "ALTER TABLE policy_create_idempotency ENABLE TRIGGER ALL",
+      );
+
+      const staleReplay = await send();
+      expect(staleReplay.statusCode).toBe(500);
+      expect(staleReplay.json().error.code).toBe("INTERNAL_ERROR");
+      expect(staleReplay.body).not.toContain(stalePolicyId);
+      expect(staleReplay.body).not.toContain(policyId);
+    } finally {
+      await migrationPool!.query(
+        "ALTER TABLE policy_create_idempotency DISABLE TRIGGER ALL",
+      );
+      await migrationPool!.query(
+        `UPDATE policy_create_idempotency
+         SET policy_id = $1
+         WHERE tenant_id = $2 AND identity_id = $3 AND state = 'COMPLETED'`,
+        [policyId, tenantId, principal.identityId],
+      );
+      await migrationPool!.query(
+        "ALTER TABLE policy_create_idempotency ENABLE TRIGGER ALL",
+      );
+    }
   });
 
   it("maps unrelated database failures to unavailable, not repository conflicts", async () => {
@@ -1608,11 +2787,14 @@ integrationSuite("PostgreSQL policy repository", () => {
           principal.identityId,
           tenantId,
         );
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint: foreignKeyFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        });
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint: foreignKeyFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        );
         await transaction.completePolicyCreateIdempotencyReservation({
           keyFingerprint: foreignKeyFingerprint,
           policyId: `policy-missing-${randomUUID()}`,
@@ -1630,11 +2812,14 @@ integrationSuite("PostgreSQL policy repository", () => {
           principal.identityId,
           tenantId,
         );
-        await transaction.attemptPolicyCreateIdempotencyReservation({
-          keyFingerprint: incompleteFingerprint,
-          requestDigest: digest.digest,
-          hmacKeyId: digest.keyId,
-        });
+        await transaction.attemptPolicyCreateIdempotencyReservation(
+          {
+            keyFingerprint: incompleteFingerprint,
+            requestDigest: digest.digest,
+            hmacKeyId: digest.keyId,
+          },
+          1_000,
+        );
       }),
     ).rejects.toBeInstanceOf(PolicyPostgresUnavailable);
 
@@ -1643,9 +2828,13 @@ integrationSuite("PostgreSQL policy repository", () => {
         code: "23505",
         constraint: "unrelated_unique_constraint",
       }),
-      ...["23503", "23514", "23502", "23P01", "40001", "40P01"].map((code) =>
-        Object.assign(new Error("synthetic PostgreSQL failure"), { code }),
+      ...["23503", "23514", "23502", "23P01", "40001", "40P01", "57014"].map(
+        (code) =>
+          Object.assign(new Error("synthetic PostgreSQL failure"), { code }),
       ),
+      Object.assign(new Error("canceling statement due to lock timeout"), {
+        code: "55P03",
+      }),
     ]) {
       await expect(
         repository!.transact(async () => {
@@ -1718,11 +2907,14 @@ integrationSuite("PostgreSQL policy repository", () => {
         principal.identityId,
         tenantA,
       );
-      await transaction.attemptPolicyCreateIdempotencyReservation({
-        keyFingerprint: fingerprint,
-        requestDigest: digest.digest,
-        hmacKeyId: digest.keyId,
-      });
+      await transaction.attemptPolicyCreateIdempotencyReservation(
+        {
+          keyFingerprint: fingerprint,
+          requestDigest: digest.digest,
+          hmacKeyId: digest.keyId,
+        },
+        1_000,
+      );
       await transaction.completePolicyCreateIdempotencyReservation({
         keyFingerprint: fingerprint,
         policyId: draft.definition.policyId,

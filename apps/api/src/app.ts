@@ -17,6 +17,7 @@ import {
 import {
   PolicyManagementError,
   PolicyManagementService,
+  PolicyIdempotencyReservationWaitTimeout,
   PolicyEventCursorSchema,
   PolicyEventPageSchema,
   PolicyLifecycleEventSchema,
@@ -28,8 +29,26 @@ import {
 import { PolicyPostgresUnavailable } from "@agenttrust/policy-postgres";
 import { RequestValidationError } from "./errors.js";
 import { validateRequest } from "./validation.js";
-import { API_REQUEST_BODY_LIMIT_BYTES } from "./request-json.js";
-import type { HmacKeyRing } from "./hmac-key-ring.js";
+import {
+  API_REQUEST_BODY_LIMIT_BYTES,
+  DuplicateJsonPropertyError,
+  InvalidPolicyJsonError,
+  parsePolicyCreateJsonBytes,
+  RequestBodyTooLargeError,
+} from "./request-json.js";
+import {
+  canonicalizePolicyCreateCommand,
+  CanonicalizationError,
+} from "./request-canonicalization.js";
+import {
+  fingerprintIdempotencyKey,
+  InvalidIdempotencyKeyError,
+} from "./idempotency.js";
+import {
+  generateRequestDigest,
+  HmacDigestUnavailableError,
+  type HmacKeyRing,
+} from "./hmac-key-ring.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -40,6 +59,7 @@ declare module "fastify" {
 export type AppDependencies = {
   identityAuthenticator?: IdentityAuthenticator;
   hmacKeyRing?: HmacKeyRing;
+  idempotencyReservationWaitMilliseconds?: number;
   policyManagementService?: Pick<
     PolicyManagementService,
     | "getPolicySummary"
@@ -47,7 +67,8 @@ export type AppDependencies = {
     | "listEventPage"
     | "listPolicySummaries"
     | "listVersionPage"
-  >;
+  > &
+    Partial<Pick<PolicyManagementService, "createPolicyIdempotently">>;
   tenantRepository?: {
     createTenant(
       principal: VerifiedPrincipal,
@@ -126,16 +147,59 @@ function tenantRepositoryError(error: unknown, reply: FastifyReply) {
   });
 }
 
+function idempotencyKeyHeader(request: FastifyRequest): string {
+  const rawValues: string[] = [];
+  for (let index = 0; index < request.raw.rawHeaders.length; index += 2) {
+    if (request.raw.rawHeaders[index]?.toLowerCase() === "idempotency-key") {
+      const value = request.raw.rawHeaders[index + 1];
+      if (value !== undefined) rawValues.push(value);
+    }
+  }
+  const normalized = request.headers["idempotency-key"];
+  if (
+    rawValues.length !== 1 ||
+    typeof normalized !== "string" ||
+    normalized !== rawValues[0] ||
+    normalized.includes(",")
+  ) {
+    throw new InvalidIdempotencyKeyError();
+  }
+  return normalized;
+}
+
 export function buildApp(
   options: FastifyServerOptions = {},
   dependencies: AppDependencies = {},
 ): ReturnType<typeof Fastify> {
+  const defaultRedactions = [
+    "req.headers.authorization",
+    "req.headers.cookie",
+    "req.headers.idempotency-key",
+  ];
+  const configuredRedact =
+    typeof options.logger === "object" ? options.logger.redact : undefined;
+  const configuredRedactionPaths = Array.isArray(configuredRedact)
+    ? configuredRedact
+    : (configuredRedact?.paths ?? []);
+  const redact = Array.isArray(configuredRedact)
+    ? [...new Set([...defaultRedactions, ...configuredRedact])]
+    : {
+        ...(configuredRedact ?? {}),
+        paths: [
+          ...new Set([...defaultRedactions, ...configuredRedactionPaths]),
+        ],
+      };
+  const logger =
+    options.logger === false
+      ? false
+      : {
+          level: "info" as const,
+          ...(typeof options.logger === "object" ? options.logger : {}),
+          redact,
+        };
   const app = Fastify({
-    logger: {
-      level: "info",
-      redact: ["req.headers.authorization", "req.headers.cookie"],
-    },
     ...options,
+    logger,
     bodyLimit: API_REQUEST_BODY_LIMIT_BYTES,
   });
   app.decorateRequest("principal", null);
@@ -456,6 +520,284 @@ export function buildApp(
       return undefined;
     }
   }
+
+  app.register(async (scope) => {
+    scope.removeContentTypeParser("application/json");
+    scope.addContentTypeParser(
+      "application/json",
+      { parseAs: "buffer" },
+      (_request, body, done) => done(null, body),
+    );
+    scope.post("/v1/tenants/:tenantId/policies", async (request, reply) => {
+      const principal = await authenticate(request, reply);
+      if (principal === undefined) return;
+      const contentType = request.headers["content-type"]
+        ?.split(";", 1)[0]
+        ?.trim()
+        .toLowerCase();
+      if (contentType !== "application/json") {
+        return reply.code(415).send({
+          error: {
+            code: "UNSUPPORTED_MEDIA_TYPE",
+            message: "Content type must be application/json.",
+          },
+        });
+      }
+      const policyService = dependencies.policyManagementService;
+      if (
+        policyService === undefined ||
+        policyService.createPolicyIdempotently === undefined
+      ) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+
+      const params = validateRequest(PolicyTenantParamsSchema, request.params);
+      const actor = createPolicyActorContext(principal, params.tenantId);
+      let rawKey: string;
+      try {
+        rawKey = idempotencyKeyHeader(request);
+        fingerprintIdempotencyKey(rawKey);
+      } catch (error) {
+        if (error instanceof InvalidIdempotencyKeyError) {
+          return reply.code(400).send({
+            error: {
+              code: "INVALID_IDEMPOTENCY_KEY",
+              message: "A valid Idempotency-Key header is required.",
+            },
+          });
+        }
+        throw error;
+      }
+      const hmacKeyRing = dependencies.hmacKeyRing;
+      const reservationWaitMilliseconds =
+        dependencies.idempotencyReservationWaitMilliseconds;
+      if (
+        hmacKeyRing === undefined ||
+        reservationWaitMilliseconds === undefined
+      ) {
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+      if (!Buffer.isBuffer(request.body)) {
+        return reply.code(400).send({
+          error: {
+            code: "INVALID_REQUEST",
+            message: "Request validation failed.",
+          },
+        });
+      }
+      const body = request.body;
+
+      try {
+        const result = await policyService.createPolicyIdempotently(
+          actor,
+          () => {
+            const input = parsePolicyCreateJsonBytes(body);
+            const canonicalRequest = canonicalizePolicyCreateCommand(input);
+            const digest = generateRequestDigest(
+              hmacKeyRing,
+              canonicalRequest,
+              "policy.create.v1",
+            );
+            return {
+              input,
+              canonicalRequest,
+              keyFingerprint: fingerprintIdempotencyKey(rawKey),
+              requestDigest: digest.digest,
+              hmacKeyId: digest.keyId,
+            };
+          },
+          (prepared, stored) =>
+            hmacKeyRing.verifyDigest(
+              {
+                keyId: stored.hmacKeyId,
+                digest: stored.requestDigest,
+              },
+              prepared.canonicalRequest,
+              "policy.create.v1",
+            ),
+          reservationWaitMilliseconds,
+        );
+        const reference = {
+          tenantId: params.tenantId,
+          policyId: result.record.definition.policyId,
+          versionNumber: 1,
+        };
+        const location =
+          `/v1/tenants/${encodeURIComponent(params.tenantId)}` +
+          `/policies/${encodeURIComponent(reference.policyId)}/versions/1`;
+
+        if (result.outcome === "REPLAYED") {
+          return reply
+            .code(200)
+            .header("Idempotency-Replayed", "true")
+            .header("Location", location)
+            .send({ reference });
+        }
+
+        const response = z
+          .object({
+            tenantId: PolicyTenantParamsSchema.shape.tenantId,
+            policyId: z.string().min(1).max(128),
+            versionNumber: z.literal(1),
+            version: PolicyVersionRecordSchema,
+            aggregateRevision: z.literal(1),
+          })
+          .strict()
+          .safeParse({
+            ...reference,
+            version: result.record,
+            aggregateRevision: 1,
+          });
+        if (
+          !response.success ||
+          response.data.version.definition.tenantId !== params.tenantId ||
+          response.data.version.definition.policyId !== reference.policyId
+        ) {
+          request.log.error(
+            { requestId: request.id },
+            "Policy create response validation failed",
+          );
+          return reply.code(500).send({
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred.",
+            },
+          });
+        }
+        return reply.code(201).header("Location", location).send(response.data);
+      } catch (error) {
+        if (
+          error instanceof InvalidIdempotencyKeyError ||
+          error instanceof DuplicateJsonPropertyError ||
+          error instanceof InvalidPolicyJsonError ||
+          error instanceof CanonicalizationError
+        ) {
+          return reply.code(400).send({
+            error: {
+              code:
+                error instanceof InvalidIdempotencyKeyError
+                  ? "INVALID_IDEMPOTENCY_KEY"
+                  : "INVALID_REQUEST",
+              message:
+                error instanceof InvalidIdempotencyKeyError
+                  ? "A valid Idempotency-Key header is required."
+                  : "Request validation failed.",
+            },
+          });
+        }
+        if (error instanceof RequestBodyTooLargeError) {
+          return reply.code(413).send({
+            error: {
+              code: "REQUEST_TOO_LARGE",
+              message: "Request payload exceeds the API size limit.",
+            },
+          });
+        }
+        if (error instanceof PolicyIdempotencyReservationWaitTimeout) {
+          return reply.code(409).send({
+            error: {
+              code: "IDEMPOTENCY_REQUEST_IN_PROGRESS",
+              message: "A request with this idempotency key is in progress.",
+            },
+          });
+        }
+        if (
+          error instanceof PolicyManagementError &&
+          error.code === "IDEMPOTENCY_KEY_REUSED"
+        ) {
+          return reply.code(409).send({
+            error: {
+              code: "IDEMPOTENCY_KEY_REUSED",
+              message:
+                "The idempotency key was already used for a different request.",
+            },
+          });
+        }
+        if (error instanceof PolicyManagementError) {
+          if (error.code === "INVALID_POLICY") {
+            return reply.code(422).send({
+              error: {
+                code: "INVALID_POLICY",
+                message: "Policy definition is invalid.",
+              },
+            });
+          }
+          if (
+            error.code === "AUTHORIZATION_DENIED" ||
+            error.code === "NOT_FOUND"
+          ) {
+            return reply.code(404).send({
+              error: {
+                code: "RESOURCE_NOT_FOUND",
+                message: "Tenant or resource was not found.",
+              },
+            });
+          }
+          if (
+            error.code === "INVALID_INPUT" ||
+            error.code === "INVALID_CONTEXT"
+          ) {
+            return reply.code(400).send({
+              error: {
+                code: "INVALID_REQUEST",
+                message: "Request validation failed.",
+              },
+            });
+          }
+          if (error.code === "CORRUPT_RECORD") {
+            request.log.error(
+              { requestId: request.id },
+              "Policy create stored record validation failed",
+            );
+            return reply.code(500).send({
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "An unexpected error occurred.",
+              },
+            });
+          }
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        if (
+          error instanceof HmacDigestUnavailableError ||
+          error instanceof PolicyPostgresUnavailable
+        ) {
+          return reply.code(503).send({
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "Policy service is unavailable.",
+            },
+          });
+        }
+        const errorName = error instanceof Error ? error.name : "UnknownError";
+        request.log.error(
+          { requestId: request.id, errorName },
+          "Policy create request failed",
+        );
+        return reply.code(503).send({
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Policy service is unavailable.",
+          },
+        });
+      }
+    });
+  });
 
   app.get("/v1/tenants/:tenantId/policies", async (request, reply) => {
     const principal = await authenticate(request, reply);
@@ -1109,6 +1451,18 @@ export function buildApp(
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (
+      error instanceof Error &&
+      (error as Error & { code?: string }).code ===
+        "FST_ERR_CTP_INVALID_MEDIA_TYPE"
+    ) {
+      return reply.code(415).send({
+        error: {
+          code: "UNSUPPORTED_MEDIA_TYPE",
+          message: "Content type must be application/json.",
+        },
+      });
+    }
     if (
       error instanceof Error &&
       (error as Error & { code?: string }).code === "FST_ERR_CTP_BODY_TOO_LARGE"

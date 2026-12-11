@@ -7,11 +7,12 @@ this conversation on 2026-12-05.
 
 **Current release boundary:** Phase 1 is not complete. Tenant self-service
 creation is hard-disabled in the API and must remain disabled until admission
-controls are implemented and independently verified. Policy creation and
-durable idempotency are not integrated. The approved ADR decisions below
-authorize architecture boundaries only; no route, migration, production
-deployment, tenant self-service activation, or runtime agent enforcement is
-approved or implemented.
+controls are implemented and independently verified. The Task 06.4
+policy-create route and durable idempotency are implemented and recorded as
+Accept with Follow-up; Task 06.5 is the final Phase 1.6 integration and
+acceptance task. The approved ADR decisions below authorize architecture
+boundaries only; they do not authorize production deployment, tenant
+self-service activation, or runtime agent enforcement.
 
 The [master tracker](phase-tracker.md) is authoritative for implementation
 status. The [Phase 1 plan](phase-1-security-core-plan.md) contains the detailed

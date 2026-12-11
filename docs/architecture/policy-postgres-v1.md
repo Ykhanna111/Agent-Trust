@@ -8,9 +8,9 @@ management package depends only on the repository port, not PostgreSQL.
 Creating a repository instance is explicit; importing the package does not
 open a connection. When authentication and database configuration are
 present, the API instantiates the identity, tenant, and policy repositories.
-The policy service currently exposes protected, tenant-scoped read routes for
-summaries, versions, and lifecycle events; policy mutation routes remain
-unimplemented.
+The policy service exposes protected, tenant-scoped read routes for summaries,
+versions, and lifecycle events, plus policy creation with durable idempotency.
+Other policy mutation routes remain unimplemented.
 
 The adapter targets PostgreSQL 17 and Node.js 24. It uses the maintained
 `pg` 8.x driver and parameterized SQL. The versioned migrations are plain SQL
@@ -19,6 +19,15 @@ migration framework was added: the current schema is compact, and handwritten
 SQL keeps tenant keys, RLS policies, deferred constraints, and lifecycle
 triggers reviewable. The trade-off is that schema changes and SQL review remain
 the responsibility of the package maintainers.
+
+Policy-create reservation timeouts are recognized using PostgreSQL 17's
+`55P03` error code and `ProcessInterrupts` source-routine diagnostic. The
+classifier does not depend on localized message or severity fields and fails
+closed when the routine is missing or unexpected. Integration tests assert
+the engine timeout and trigger-raised diagnostic distinction on the CI
+PostgreSQL 17 image. Other PostgreSQL major versions are not claimed as
+supported; revalidate the routine diagnostic before any future major-version
+upgrade.
 
 ## Relational schema
 
