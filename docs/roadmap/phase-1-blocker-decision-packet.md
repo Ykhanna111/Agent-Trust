@@ -265,10 +265,12 @@ TENANT_CREATION_DISABLED` while disabled.
 ## ADR-0006 decision packet — durable idempotency
 
 ADR-0006 is **Accepted for policy-create-only architecture and scope** by
-product-owner decision dated 2026-12-05. Detailed implementation, operational
-sign-offs, and independent Task 06.2 re-audit remain pending. Tenant-create
-idempotency is excluded from the initial scope. No idempotency table,
-migration, reservation, mutation route, or durable replay behavior exists.
+product-owner decision dated 2026-12-05. Task 06.2 is independently
+**ACCEPTED WITH FOLLOW-UP**. Detailed implementation and operational
+sign-offs remain pending. Tenant-create
+idempotency is excluded from the initial scope. The policy-create-only
+idempotency table, migration, reservation, mutation route, and durable replay
+behavior are implemented and accepted with follow-up.
 
 ### Decisions and recommendations
 
@@ -602,9 +604,13 @@ acceptance.
 
 - [ ] Preserve accepted Phase 1.1–1.5 work and rerun their focused engine,
       lifecycle, identity, tenant, migration and API regression suites.
-- [ ] Task 06.2: obtain independent re-audit of strict parsing, canonicalization,
-      raw key boundary, HMAC configuration and the corrected canonical digest
-      encoding; resolve findings.
+- [x] Task 06.2: independent re-audit completed. Strict parsing,
+      canonicalization, raw-key boundary, HMAC configuration and corrected
+      canonical digest encoding are resolved with 57 focused tests passed across
+      four helper/API test files. Earlier PostgreSQL 17.12 Task 06.5 evidence
+      of 37 integration and 165 full-suite tests passed was not rerun because
+      database credentials and variables were unavailable.
+      Operational and compatibility follow-ups remain open.
 - [ ] Resolve the remaining partial P0 controls in the Phase 1.7 traceability
       table: SEC-PLAT-002 complete role/action coverage for current routes;
       SEC-PLAT-003 coverage for every current tenant data path; SEC-PLAT-004
@@ -733,7 +739,8 @@ acceptance.
 
 ### Independent audit and exit approval
 
-- [ ] Independent security re-audit of Task 06.2 after its correction.
+- [x] Independent security re-audit of Task 06.2 after its correction;
+      disposition: ACCEPTED WITH FOLLOW-UP.
 - [ ] Independent database/RLS/migration review of Task 06.3 and concurrent
       transaction/replay review of Task 06.4.
 - [ ] Independent review of ADR-0005 admission controls before any enablement.
@@ -756,8 +763,9 @@ acceptance.
    configurable bounded wait only after load testing. Keep unresolved ADR-0005
    quotas, reconciliation, admin workflow, rollout and proxy topology open;
    none is required to maintain the current hard-disable.
-3. Independently re-audit Task 06.2 implementation and corrected digest
-   validation; resolve any findings before persistence depends on it.
+3. Task 06.2 independent re-audit is complete and it is ACCEPTED WITH
+   FOLLOW-UP. Preserve the open secret, database/key, backup/recovery,
+   monitoring/capacity, load-tested wait and PostgreSQL diagnostic follow-ups.
 4. Implement Task 06.3 additive policy-idempotency migration and repository
    transaction support; run real restricted-role PostgreSQL migration/RLS/
    constraint/rollback tests.

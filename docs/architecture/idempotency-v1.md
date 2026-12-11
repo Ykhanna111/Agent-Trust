@@ -1,6 +1,13 @@
 # Durable API idempotency v1 — approved architecture and implementation status
 
 - **Status:** Policy-create-only architecture approved on 2026-12-05.
+  Task 06.2 independent final audit is ACCEPTED WITH FOLLOW-UP. The
+  independent rerun passed 57 focused helper/API tests across four test files;
+  route-level integration findings are resolved. Earlier PostgreSQL 17.12
+  Task 06.5 implementation-run evidence remains 37 integration tests and 165
+  full-suite tests passed, zero skipped; that evidence was not rerun during
+  this independent review because database credentials and variables were
+  unavailable.
   Task 06.3 independent audit disposition is Accept with Follow-up. Task 06.4
   implementation's independent audit disposition is Accept with Follow-up
   (2026-12-11), with the LOW PostgreSQL 17 `ProcessInterrupts` compatibility
@@ -445,6 +452,13 @@ and implementation evidence remain outstanding:
   is feasible; production database role/grant/inheritance review; HMAC secret
   custody and rotation; historical key retention; backup and recovery;
   monitoring and capacity; and load-tested reservation-wait configuration.
+- **Task 06.2:** independent final audit returned ACCEPTED WITH FOLLOW-UP.
+  The independent rerun passed 57 focused helper/API tests across
+  `idempotency.test.ts`, `hmac-key-ring.test.ts`, `request-json.test.ts`, and
+  `app.test.ts`. Route-level integration findings are resolved. Earlier
+  PostgreSQL 17.12 Task 06.5 evidence remains 37 integration tests and 165
+  full-suite tests passed, zero skipped, but was not rerun in this independent
+  review because database credentials and variables were unavailable.
 - **Task 06.4:** independent audit returned Accept with Follow-up on
   2026-12-11; preserve the LOW `ProcessInterrupts` compatibility follow-up.
   Task 06.5 final integration evidence is complete with a recommendation of

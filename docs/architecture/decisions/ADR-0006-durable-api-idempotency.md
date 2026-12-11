@@ -1,6 +1,7 @@
 # ADR-0006: Durable idempotency for generated-ID API creation
 
-- **Status:** Accepted — initial policy-create-only architecture; Task 06.3
+- **Status:** Accepted — initial policy-create-only architecture; Task 06.2
+  independent final audit disposition is ACCEPTED WITH FOLLOW-UP; Task 06.3
   independent audit disposition is Accept with Follow-up; Task 06.4
   independent audit disposition is Accept with Follow-up (2026-12-11), with
   its LOW PostgreSQL 17 diagnostic-compatibility follow-up retained; Task 06.5
@@ -196,10 +197,14 @@ does not replace these specialist reviews or implementation evidence.
 - Tenant provisioning: tenant-create idempotency is explicitly deferred from
   this initial scope. Any future inclusion requires a separate product-owner
   decision and ADR update after ADR-0005 admission controls are approved.
-- Implementation/audit: Task 06.3 and Task 06.4 are Accept with Follow-up.
+- Implementation/audit: Task 06.2 is ACCEPTED WITH FOLLOW-UP following 57
+  passing focused helper/API tests across four test files. Earlier PostgreSQL
+  17.12 Task 06.5 evidence remains 37 integration tests and 165 full-suite
+  tests passed, but was not rerun during this independent review because
+  database credentials and variables were unavailable. Task 06.3 and Task 06.4
+  are Accept with Follow-up.
   Task 06.5 final integration evidence is complete with a recommendation of
-  ACCEPT WITH FOLLOW-UP. The independent Task 06.2 final acceptance remains a
-  separate required gate.
+  ACCEPT WITH FOLLOW-UP.
 
 ## References
 
